@@ -32,6 +32,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     private let ocr = OCRService()
     private let notice = CopyNotice()
     private var ocrTask: Task<Void, Never>?
+    private var copyChain: Task<Result<String?, Error>, Never>?
     private var ocrSequence = 0
     private var pendingInput = Data()
     private var discardingInput = false
@@ -70,6 +71,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                                                                              object: id, userInfo: nil,
                                                                              deliverImmediately: true)
                 fflush(stdout)
+                Diagnostics.flush()
                 exit(0)
             }
         }
@@ -523,11 +525,21 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     private func captured(_ image: CGImage, textOnly: Bool) {
         guard let monitor, let store else { return }
         let initialChange = NSPasteboard.general.changeCount
-        let id: String?
-        do {
-            id = textOnly ? nil : try monitor.copyImage(image)
-            if !textOnly { announce("图片已复制") }
-        } catch { show(error); return }
+        // PNG-encoding and hashing a full-screen Retina capture takes a few hundred
+        // milliseconds; doing it inline froze the UI right after the overlay closed.
+        // It runs in the background now, chained so two quick captures still reach
+        // the clipboard in the order they were taken.
+        var copy: Task<Result<String?, Error>, Never>?
+        if !textOnly {
+            let previous = copyChain
+            let job = Task { () -> Result<String?, Error> in
+                _ = await previous?.value
+                do { return .success(try await monitor.copyImageInBackground(image)) }
+                catch { return .failure(error) }
+            }
+            copyChain = job
+            copy = job
+        }
         // One job at a time, newest wins. A screenshot taken while a previous
         // recognition was still running used to be refused outright ("正在识别文字"),
         // which read as the hotkey being dead. Cancel the older job instead: its
@@ -538,6 +550,20 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         let sequence = ocrSequence
         ocrTask = Task { [weak self] in
             guard let self else { return }
+            // Only the newest job owns the slot; a cancelled predecessor finishing
+            // later must not clear a task that is already running.
+            defer { if sequence == ocrSequence { ocrTask = nil } }
+            var id: String?
+            if let copy {
+                switch await copy.value {
+                case .success(let copied):
+                    id = copied
+                    announce("图片已复制")
+                case .failure(let error):
+                    show(error)
+                    return
+                }
+            }
             if textOnly {
                 // The first request in a process pays the whole recogniser load. Say so
                 // instead of leaving the user staring at the same hint for 13 s.
@@ -545,6 +571,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                 announce(prepared ? "正在识别文字…" : "首次识别需加载模型，可能要十几秒…")
             }
             do {
+                try Task.checkCancellation()
                 let text = try await ocr.recognize(image)
                 try Task.checkCancellation()
                 if textOnly {
@@ -568,9 +595,6 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                 // explicit text action reports back to the user.
                 if textOnly { show(error) }
             }
-            // Only the newest job owns the slot; a cancelled predecessor finishing
-            // later must not clear a task that is already running.
-            if sequence == ocrSequence { ocrTask = nil }
         }
     }
 
@@ -639,5 +663,6 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         settingsPanel?.close()
         notice.close()
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+        Diagnostics.flush()
     }
 }

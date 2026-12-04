@@ -29,12 +29,27 @@ public final class OverlayWindowController {
     private var generation = 0
     private var isPresented = false
     private let grabber = ScreenGrabber()
-    private let colors: [NSColor] = [.systemRed, .systemYellow, .systemBlue]
-    private let widths: [CGFloat] = [2, 4, 6]
+    static let colors: [NSColor] = [.systemRed, .systemYellow, .systemBlue]
+    static let colorNames = ["红", "黄", "蓝"]
+    static let widths: [CGFloat] = [2, 4, 6]
+    private var colors: [NSColor] { Self.colors }
+    private var widths: [CGFloat] { Self.widths }
     var selection = CGRect.null
     var tool: Tool = .selection
-    var colorIndex = 0
-    var widthIndex = 0
+    /// The rectangle colour and line width carry over between captures and
+    /// launches: re-picking them on every screenshot was the main complaint.
+    var colorIndex = OverlayWindowController.storedIndex(OverlayWindowController.colorKey) {
+        didSet { UserDefaults.standard.set(colorIndex, forKey: Self.colorKey) }
+    }
+    var widthIndex = OverlayWindowController.storedIndex(OverlayWindowController.widthKey) {
+        didSet { UserDefaults.standard.set(widthIndex, forKey: Self.widthKey) }
+    }
+    private static let colorKey = "capture.rectangleColorIndex"
+    private static let widthKey = "capture.rectangleWidthIndex"
+
+    private static func storedIndex(_ key: String) -> Int {
+        min(max(UserDefaults.standard.integer(forKey: key), 0), 2)
+    }
     /// Confirmation keys, configured by the host and read only while the overlay
     /// owns the keyboard. Defaults: Return copies the image, Space copies OCR text.
     public var imageKey = ActionKey.imageDefault
@@ -49,9 +64,12 @@ public final class OverlayWindowController {
         case .rectangle: toolName = "矩形"
         case .mosaic: toolName = "马赛克"
         }
-        let colorName = ["红", "黄", "蓝"][colorIndex]
+        // Colour and width only style rectangles; listing them under the
+        // selection or mosaic tool suggested they applied there too.
+        let style = tool == .rectangle
+            ? " · \(Self.colorNames[colorIndex]) · \(Int(widths[widthIndex])) pt" : ""
         return selection.isNull ? "拖动框选 · Esc 取消" :
-            "\(Int(selection.width)) × \(Int(selection.height)) · \(toolName) · \(colorName) · \(Int(widths[widthIndex])) pt · \(imageKey.displayString) 复制 · \(textKey.displayString) 取字 · L 长截图 · Esc 取消"
+            "\(Int(selection.width)) × \(Int(selection.height)) · \(toolName)\(style) · \(imageKey.displayString) 复制 · \(textKey.displayString) 取字 · L 长截图 · Esc 取消"
     }
 
     public var onCapture: ((CGImage, Bool) -> Void)?
@@ -351,7 +369,13 @@ public final class OverlayWindowController {
             cancel()
         }
         scrollCapture = session
-        for panel in panels { panel.orderOut(nil) }
+        // The session grabs its own frames; the frozen full-display frames are
+        // tens of megabytes per Retina screen and nothing reads them again.
+        for panel in panels {
+            panel.orderOut(nil)
+            (panel.contentView as? CanvasView)?.image = nil
+        }
+        frames.removeAll()
         session.start()
     }
 

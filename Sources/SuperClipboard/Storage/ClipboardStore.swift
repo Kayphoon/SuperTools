@@ -150,16 +150,40 @@ public final class ClipboardStore {
         return id
     }
 
-    @discardableResult
-    public func recordImage(_ image: CGImage, source: String? = nil) throws -> String? {
+    /// Everything about an image that is expensive to derive — the pixel hash
+    /// (a full bitmap copy plus SHA-256), the thumbnail and optionally the PNG
+    /// bytes — computed once, off the main thread, by `prepare(_:encodePNG:)`.
+    public struct PreparedImage: @unchecked Sendable {
+        public let image: CGImage
+        public let hash: String
+        public let thumbnail: CGImage
+        public let png: Data?
+    }
+
+    /// Thread-safe: touches only the image passed in. Run it from a detached
+    /// task so a multi-megapixel capture does not stall the main thread.
+    public nonisolated static func prepare(_ image: CGImage, encodePNG: Bool = false,
+                                           png: Data? = nil) throws -> PreparedImage {
         let hash = try ImageDiskCache.hash(image)
         let thumbnail = try ImageDiskCache.thumbnail(image)
+        let data = try png ?? (encodePNG ? ImageDiskCache.pngData(image) : nil)
+        return PreparedImage(image: image, hash: hash, thumbnail: thumbnail, png: data)
+    }
+
+    @discardableResult
+    public func recordImage(_ image: CGImage, source: String? = nil) throws -> String? {
+        try recordImage(Self.prepare(image), source: source)
+    }
+
+    @discardableResult
+    public func recordImage(_ prepared: PreparedImage, source: String? = nil) throws -> String? {
+        let image = prepared.image, hash = prepared.hash, thumbnail = prepared.thumbnail
         let id = "image:" + hash
         let previousOCR = entries.first(where: { $0.id == id })?.ocrText
         let source = existingSource(for: id) ?? source
         let url: URL?
         if imagePersistenceEnabled {
-            url = try cache.save(image, hash: hash) { incomingBytes in
+            url = try cache.save(image, hash: hash, png: prepared.png) { incomingBytes in
                 while try cache.bytes() + incomingBytes > ImageDiskCache.byteLimit - 8 * 1024 * 1024 {
                     guard let index = entries.lastIndex(where: { $0.kind == .image && $0.imageURL != nil }) else {
                         throw ClipboardError.imageTooLarge
@@ -192,10 +216,14 @@ public final class ClipboardStore {
 
     public func search(_ query: String) -> [ClipboardEntry] {
         guard !query.isEmpty else { return entries }
-        return entries.filter {
-            ($0.text ?? "").localizedCaseInsensitiveContains(query) ||
-            ($0.ocrText ?? "").localizedCaseInsensitiveContains(query)
+        // Runs on every keystroke over up to 1000 entries of up to 16 KiB each;
+        // a plain case-insensitive scan is several times cheaper than the
+        // locale-aware variant and matches the same for Chinese and English.
+        func matches(_ text: String?) -> Bool {
+            guard let text else { return false }
+            return text.range(of: query, options: .caseInsensitive) != nil
         }
+        return entries.filter { matches($0.text) || matches($0.ocrText) }
     }
 
     public func copy(_ id: String, to pasteboard: NSPasteboard) throws {

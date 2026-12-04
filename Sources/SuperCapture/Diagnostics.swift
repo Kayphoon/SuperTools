@@ -19,8 +19,21 @@ public enum Diagnostics {
 
     private static let byteLimit = 256 * 1024
 
+    /// File I/O happens here, never on the caller's thread: the log is written
+    /// from the main thread on every key press, capture and stitched scroll
+    /// frame, and an open/seek/write/close per line showed up as UI hitches.
+    private static let queue = DispatchQueue(label: "com.supertools.diagnostics", qos: .utility)
+
     public static func log(_ message: String) {
-        let line = "[\(formatter.string(from: Date()))] \(message)\n"
+        let date = Date()
+        queue.async { write(message, at: date) }
+    }
+
+    /// Blocks until every queued line is on disk; call before `exit`.
+    public static func flush() { queue.sync {} }
+
+    private static func write(_ message: String, at date: Date) {
+        let line = "[\(formatter.string(from: date))] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 

@@ -95,15 +95,14 @@ final class ScrollCaptureController {
     private var closed = false
 
     // Compositing state, all in top-left-origin pixel coordinates of the region.
-    private var canvasImage: CGImage?
-    private var canvasTop = 0        // placement-space top of the current canvas
-    private var lastFrameTop = 0     // placement-space top of the last matched frame
-    private var lastGray: GrayFrame?
-    private var frameWidth = 0
-    private var frameHeight = 0
+    // It is only ever replaced on the main actor, with a value the background
+    // stitch step derived from the previous one (`tickInFlight` keeps those
+    // steps strictly sequential).
+    private var state = StitchState()
+    private var canvasImage: CGImage? { state.canvasImage }
 
-    private static let maxPixelCount = 64_000_000   // same budget as AnnotationRenderer
-    private static let maxHeight = 24_000
+    private nonisolated static let maxPixelCount = 64_000_000   // same budget as AnnotationRenderer
+    private nonisolated static let maxHeight = 24_000
 
     init(selection: CGRect, displayFrame: CGRect) {
         self.selection = selection
@@ -157,12 +156,15 @@ final class ScrollCaptureController {
         let border = ScrollPanel(contentRect: selection.insetBy(dx: -2, dy: -2),
                                  styleMask: [.borderless, .nonactivatingPanel],
                                  backing: .buffered, defer: false)
-        border.level = .screenSaver
         border.isOpaque = false
         border.backgroundColor = .clear
         border.hasShadow = false
         border.hidesOnDeactivate = false
+        // `isFloatingPanel` resets the level to .floating, so the level must be
+        // assigned after it: below .screenSaver the grabber does not exclude this
+        // panel, and its border and green flash were photographed into the frames.
         border.isFloatingPanel = true
+        border.level = .screenSaver
         border.isReleasedWhenClosed = false
         border.ignoresMouseEvents = true
         border.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
@@ -225,12 +227,15 @@ final class ScrollCaptureController {
         let control = ScrollPanel(contentRect: CGRect(origin: origin, size: size),
                                   styleMask: [.borderless, .nonactivatingPanel],
                                   backing: .buffered, defer: false)
-        control.level = .screenSaver
         control.isOpaque = false
         control.backgroundColor = .clear
         control.hasShadow = false
         control.hidesOnDeactivate = false
+        // `isFloatingPanel` resets the level to .floating, so the level must be
+        // assigned after it: below .screenSaver the grabber does not exclude this
+        // panel, and its border and green flash were photographed into the frames.
         control.isFloatingPanel = true
+        control.level = .screenSaver
         control.isReleasedWhenClosed = false
         control.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         control.contentView = surface
@@ -279,11 +284,23 @@ final class ScrollCaptureController {
             guard let self else { return }
             defer { tickInFlight = false }
             do {
-                let frames = try await grabber.capture()
+                // Both session panels (border and controls) must be excluded
+                // before the grabber may reuse its content filter.
+                let frame = try await grabber.captureRegion(selection, displayFrame: displayFrame,
+                                                           minimumExcludedWindows: 2)
                 guard !closed else { return }
                 consecutiveFailures = 0
-                guard let crop = cropRegion(from: frames) else { return }
-                accept(crop)
+                guard frame.width >= 8, frame.height >= 8 else { return }
+                // Grayscale conversion, the offset search and re-compositing a
+                // canvas that can reach tens of megapixels used to run right here
+                // on the main thread, five times a second, stalling the control
+                // bar and every other window. They run in the background now.
+                let previous = state
+                let outcome = await Task.detached(priority: .userInitiated) {
+                    Self.stitch(previous, frame: frame)
+                }.value
+                guard !closed else { return }
+                apply(outcome)
             } catch {
                 consecutiveFailures += 1
                 if consecutiveFailures > 12 {
@@ -294,91 +311,118 @@ final class ScrollCaptureController {
         }
     }
 
-    private func cropRegion(from frames: [DisplayFrame]) -> CGImage? {
-        guard let display = frames.first(where: { $0.frame == displayFrame }) ?? frames.first else { return nil }
-        let pixels = SelectionGeometry.pixels(for: selection, screen: display.frame,
-                                              width: display.image.width, height: display.image.height)
-        guard !pixels.isNull, pixels.width >= 8, pixels.height >= 8 else { return nil }
-        return display.image.cropping(to: pixels)
+    private func apply(_ outcome: StitchOutcome) {
+        switch outcome {
+        case .unchanged:
+            break
+        case .noMatch(let message):
+            // The page moved but no overlap matched — a slice may be missing.
+            Diagnostics.log(message)
+            borderView?.showWarning()
+        case .updated(let next, let thumbnail, let message):
+            state = next
+            Diagnostics.log(message)
+            updateFeedback(thumbnail: thumbnail)
+        case .full(let next):
+            state = next
+            finish()
+        }
     }
 
-    private func accept(_ frame: CGImage) {
-        guard let gray = Self.grayFrame(from: frame) else { return }
-        guard let lastGray else {
-            canvasImage = frame
-            frameWidth = frame.width
-            frameHeight = frame.height
-            canvasTop = 0
-            lastFrameTop = 0
-            self.lastGray = gray
-            Diagnostics.log("scroll: first frame \(frame.width)x\(frame.height)")
-            updateFeedback()
-            return
+    fileprivate struct StitchState: @unchecked Sendable {
+        var canvasImage: CGImage?
+        var canvasTop = 0        // placement-space top of the current canvas
+        var lastFrameTop = 0     // placement-space top of the last matched frame
+        var lastGray: GrayFrame?
+        var frameWidth = 0
+        var frameHeight = 0
+    }
+
+    fileprivate enum StitchOutcome: @unchecked Sendable {
+        case unchanged
+        case noMatch(String)
+        case updated(StitchState, thumbnail: CGImage?, log: String)
+        /// The canvas hit its size budget; finish with what is there.
+        case full(StitchState)
+    }
+
+    /// Pure step: previous state plus one region frame in, next state out.
+    /// Touches nothing but its arguments, so it runs off the main actor.
+    private nonisolated static func stitch(_ previous: StitchState, frame: CGImage) -> StitchOutcome {
+        guard let gray = grayFrame(from: frame) else { return .unchanged }
+        var state = previous
+        guard let lastGray = state.lastGray else {
+            state.canvasImage = frame
+            state.frameWidth = frame.width
+            state.frameHeight = frame.height
+            state.canvasTop = 0
+            state.lastFrameTop = 0
+            state.lastGray = gray
+            return .updated(state, thumbnail: thumbnail(from: frame),
+                            log: "scroll: first frame \(frame.width)x\(frame.height)")
         }
-        guard frame.width == frameWidth, frame.height == frameHeight else { return }
+        let frameWidth = state.frameWidth, frameHeight = state.frameHeight
+        guard frame.width == frameWidth, frame.height == frameHeight else { return .unchanged }
         let stillness = ScrollStitcher.meanAbsoluteDifference(lastGray, gray)
-        if stillness < 1.2 { return }
+        if stillness < 1.2 { return .unchanged }
         let match = ScrollStitcher.match(previous: lastGray, current: gray)
         guard let dy = match.dy else {
-            // The page moved but no overlap matched — a slice may be missing.
-            Diagnostics.log("scroll: no match stillness=\(Self.fmt(stillness)) best=\(Self.fmt(match.bestScore)) second=\(Self.fmt(match.runnerUpScore)) canvasHeight=\(canvasImage?.height ?? 0)")
-            borderView?.showWarning()
-            return
+            return .noMatch("scroll: no match stillness=\(fmt(stillness)) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) canvasHeight=\(state.canvasImage?.height ?? 0)")
         }
-        guard dy != 0 else { return }
+        guard dy != 0 else { return .unchanged }
 
-        let newTop = lastFrameTop + dy
+        let newTop = state.lastFrameTop + dy
         // Scrolling back up undoes overshoot: everything captured below the
         // current viewport's bottom edge is trimmed off the canvas, so the
         // user can back out of an unwanted tail instead of restarting.
         // Scrolling down again afterwards simply re-appends.
-        if dy < 0, let canvasImage {
+        if dy < 0, let canvasImage = state.canvasImage {
             let currentBottom = newTop + frameHeight
-            let canvasBottom = canvasTop + canvasImage.height
-            if currentBottom > canvasTop, currentBottom < canvasBottom,
+            let canvasBottom = state.canvasTop + canvasImage.height
+            if currentBottom > state.canvasTop, currentBottom < canvasBottom,
                let trimmed = canvasImage.cropping(to: CGRect(x: 0, y: 0, width: frameWidth,
-                                                              height: currentBottom - canvasTop)) {
-                self.canvasImage = trimmed
+                                                              height: currentBottom - state.canvasTop)) {
+                state.canvasImage = trimmed
             }
         }
+        let canvasTop = state.canvasTop
         let newCanvasTop = min(canvasTop, newTop)
-        let newCanvasBottom = max(canvasTop + (canvasImage?.height ?? frameHeight), newTop + frameHeight)
+        let newCanvasBottom = max(canvasTop + (state.canvasImage?.height ?? frameHeight), newTop + frameHeight)
         let newHeight = newCanvasBottom - newCanvasTop
-        guard newHeight <= Self.maxHeight, newHeight * frameWidth <= Self.maxPixelCount,
-              let canvasImage,
+        guard newHeight <= maxHeight, newHeight * frameWidth <= maxPixelCount,
+              let canvasImage = state.canvasImage,
               let context = CGContext(data: nil, width: frameWidth, height: newHeight,
                                       bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            finish()
-            return
+            return .full(state)
         }
         // CGContext origin is bottom-left; convert top-origin placements.
         context.draw(canvasImage, in: CGRect(x: 0, y: newHeight - (canvasTop - newCanvasTop) - canvasImage.height,
                                              width: frameWidth, height: canvasImage.height))
         context.draw(frame, in: CGRect(x: 0, y: newHeight - (newTop - newCanvasTop) - frameHeight,
                                        width: frameWidth, height: frameHeight))
-        guard let merged = context.makeImage() else { return }
-        self.canvasImage = merged
-        canvasTop = newCanvasTop
-        lastFrameTop = newTop
-        self.lastGray = gray
-        Diagnostics.log("scroll: stitched dy=\(dy) best=\(Self.fmt(match.bestScore)) second=\(Self.fmt(match.runnerUpScore)) canvasHeight=\(merged.height)")
-        updateFeedback()
+        guard let merged = context.makeImage() else { return .unchanged }
+        state.canvasImage = merged
+        state.canvasTop = newCanvasTop
+        state.lastFrameTop = newTop
+        state.lastGray = gray
+        return .updated(state, thumbnail: thumbnail(from: merged),
+                        log: "scroll: stitched dy=\(dy) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) canvasHeight=\(merged.height)")
     }
 
-    private static func fmt(_ value: Double) -> String {
+    private nonisolated static func fmt(_ value: Double) -> String {
         value.isFinite ? String(format: "%.2f", value) : "inf"
     }
 
     /// Everything the user can see about capture progress lives here: the
     /// height readout, the live preview of the stitched canvas, and the
     /// border flash confirming the frame landed.
-    private func updateFeedback() {
+    private func updateFeedback(thumbnail: CGImage?) {
         guard let canvasImage else { return }
         statusLabel?.stringValue = "滚动长截图 · 已捕获 \(canvasImage.height) px · 往回滚可撤销，点完成结束"
         borderView?.flashCaptured()
-        guard let previewView, let thumbnail = Self.thumbnail(from: canvasImage) else { return }
+        guard let previewView, let thumbnail else { return }
         previewView.image = NSImage(cgImage: thumbnail,
                                     size: NSSize(width: thumbnail.width, height: thumbnail.height))
         // The preview is the only place the user can check the stitch, so
@@ -400,7 +444,7 @@ final class ScrollCaptureController {
     /// Bounded downscale of the stitched canvas for the control-bar preview;
     /// proportional, at most 600×1200 px regardless of canvas size, so the
     /// enlarged preview stays crisp on Retina displays.
-    private static func thumbnail(from image: CGImage) -> CGImage? {
+    private nonisolated static func thumbnail(from image: CGImage) -> CGImage? {
         let scale = min(600 / CGFloat(image.width), 1200 / CGFloat(image.height), 1)
         let width = max(1, Int(CGFloat(image.width) * scale))
         let height = max(1, Int(CGFloat(image.height) * scale))
@@ -415,7 +459,7 @@ final class ScrollCaptureController {
 
     /// Grayscale copy at full height (so detected offsets are exact pixel rows)
     /// with the width capped for matching speed. Row 0 is the top row.
-    private static func grayFrame(from image: CGImage) -> GrayFrame? {
+    private nonisolated static func grayFrame(from image: CGImage) -> GrayFrame? {
         let height = image.height
         let width = min(image.width, 480)
         guard width >= 8, height >= 40 else { return nil }

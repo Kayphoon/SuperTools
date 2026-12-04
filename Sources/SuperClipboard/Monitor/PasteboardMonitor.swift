@@ -43,40 +43,90 @@ public final class PasteboardMonitor {
         guard !items.contains(where: { item in
             item.types.contains(where: { Self.excludedTypes.contains($0.rawValue) })
         }) else { return }
-        do {
-            // Prefer images over text when an application offers both forms.
-            // Never read every item's full-resolution image into a queue.
-            for type in [NSPasteboard.PasteboardType.png, .tiff] {
-                if let data = pasteboard.data(forType: type) {
-                    guard data.count <= ImageDiskCache.byteLimit,
-                          let source = CGImageSourceCreateWithData(data as CFData, nil),
-                          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                          let width = properties[kCGImagePropertyPixelWidth] as? Int,
-                          let height = properties[kCGImagePropertyPixelHeight] as? Int,
-                          width > 0, height > 0, width <= 16_384, height <= 16_384,
-                          width * height <= 64_000_000,
-                          let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
-                    guard pasteboard.changeCount == change else { return }
-                    try store.recordImage(image, source: sourceApp)
-                    return
+        // Prefer images over text when an application offers both forms.
+        // Never read every item's full-resolution image into a queue.
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = pasteboard.data(forType: type) {
+                guard data.count <= ImageDiskCache.byteLimit else { return }
+                // Decoding, hashing and thumbnailing a large picture takes tens to
+                // hundreds of milliseconds, so it runs off the main thread; the
+                // record lands on the main actor in copy order (see `enqueue`).
+                let isPNG = type == .png
+                enqueue { [weak self] in
+                    let prepared = await Task.detached(priority: .userInitiated) {
+                        Self.decode(data, isPNG: isPNG)
+                    }.value
+                    guard let self, let prepared else { return }
+                    do { try self.store.recordImage(prepared, source: sourceApp) } catch { self.onError?(error) }
                 }
+                return
             }
-            if let text = pasteboard.string(forType: .string), pasteboard.changeCount == change {
+        }
+        if let text = pasteboard.string(forType: .string), pasteboard.changeCount == change {
+            if pipeline == nil {
                 store.recordText(text, source: sourceApp)
+            } else {
+                // An image copied just before is still being prepared; keep order.
+                enqueue { [weak self] in self?.store.recordText(text, source: sourceApp) }
             }
-        } catch { onError?(error) }
+        }
+    }
+
+    /// Serial queue of history writes that had to wait for background work,
+    /// so a text copied right after an image never lands before it.
+    private var pipeline: Task<Void, Never>?
+    private var pipelineSequence = 0
+
+    private func enqueue(_ work: @escaping @MainActor () async -> Void) {
+        let previous = pipeline
+        pipelineSequence += 1
+        let sequence = pipelineSequence
+        pipeline = Task { [weak self] in
+            await previous?.value
+            await work()
+            guard let self, self.pipelineSequence == sequence else { return }
+            self.pipeline = nil
+        }
+    }
+
+    /// Waits for history writes still being prepared in the background.
+    public func drain() async {
+        while let pending = pipeline { await pending.value }
+    }
+
+    private nonisolated static func decode(_ data: Data, isPNG: Bool) -> ClipboardStore.PreparedImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 16_384, height <= 16_384,
+              width * height <= 64_000_000,
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        // An external PNG is already the exact bytes the disk cache would write.
+        return try? ClipboardStore.prepare(image, png: isPNG ? data : nil)
     }
 
     @discardableResult
     public func copyImage(_ image: CGImage) throws -> String? {
-        let bitmap = NSBitmapImageRep(cgImage: image)
-        guard let data = bitmap.representation(using: .png, properties: [:]) else {
-            throw ClipboardError.encodingFailed
-        }
+        try copyPrepared(ClipboardStore.prepare(image, encodePNG: true))
+    }
+
+    /// Same as `copyImage`, but the PNG encode, pixel hash and thumbnail — the
+    /// slow part for a full-screen Retina capture — run off the main thread.
+    @discardableResult
+    public func copyImageInBackground(_ image: CGImage) async throws -> String? {
+        let prepared = try await Task.detached(priority: .userInitiated) {
+            try ClipboardStore.prepare(image, encodePNG: true)
+        }.value
+        return try copyPrepared(prepared)
+    }
+
+    private func copyPrepared(_ prepared: ClipboardStore.PreparedImage) throws -> String? {
+        guard let data = prepared.png else { throw ClipboardError.encodingFailed }
         pasteboard.clearContents()
         guard pasteboard.setData(data, forType: .png) else { throw ClipboardError.pasteboardWriteFailed }
         lastChange = pasteboard.changeCount
-        return try store.recordImage(image, source: Bundle.main.bundleIdentifier)
+        return try store.recordImage(prepared, source: Bundle.main.bundleIdentifier)
     }
 
     public func copyText(_ text: String) throws {

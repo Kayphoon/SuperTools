@@ -26,7 +26,7 @@ public actor OCRService {
 
     public init() {}
 
-    public func recognize(_ image: CGImage) throws -> String {
+    public func recognize(_ image: CGImage) async throws -> String {
         try Task.checkCancellation()
         let request = VNRecognizeTextRequest()
         // `.fast` is not an option here: on a full-resolution screenshot it turns
@@ -43,9 +43,19 @@ public actor OCRService {
         // it also makes the cold-start model load slower (27 s against 14 s).
         request.automaticallyDetectsLanguage = false
         request.usesLanguageCorrection = true
+        // `perform` is synchronous and holds this actor for its whole run. A
+        // superseded job used to finish recognising a full screenshot nobody
+        // needed while the user's new request queued behind it; cancelling the
+        // Swift task now cancels the Vision request too, freeing the actor.
+        let handle = CancellableRequest(request)
         do {
-            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            try await withTaskCancellationHandler {
+                try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            } onCancel: {
+                handle.cancel()
+            }
         } catch {
+            if Task.isCancelled { throw CancellationError() }
             // A picture or a blank area is not an error: Vision returns an empty
             // result list for those, and the caller turns that into `OCRFailure.empty`.
             // Anything thrown here is a real recogniser failure (error 1 is the E5RT /
@@ -60,4 +70,12 @@ public actor OCRService {
         return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
     }
 
+}
+
+/// Lets the cancellation handler (which may run on any thread) reach the
+/// request; `VNRequest.cancel()` is documented as safe to call concurrently.
+private final class CancellableRequest: @unchecked Sendable {
+    private let request: VNRequest
+    init(_ request: VNRequest) { self.request = request }
+    func cancel() { request.cancel() }
 }

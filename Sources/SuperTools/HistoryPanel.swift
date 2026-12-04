@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import ImageIO
 import SuperCapture
 import SuperClipboard
 
@@ -448,6 +449,28 @@ private final class HistoryPreviewView: NSView {
     private let sizeValue = NSTextField(labelWithString: "")
     private let timeValue = NSTextField(labelWithString: "")
     private var shownID: String?
+    private var previewLoad: Task<Void, Never>?
+
+    private struct LoadedPreview: @unchecked Sendable {
+        let image: CGImage
+        let width: Int
+        let height: Int
+    }
+
+    private nonisolated static func loadPreview(_ url: URL, maxPixelSize: Int) -> LoadedPreview? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return LoadedPreview(image: image, width: width, height: height)
+    }
 
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -543,6 +566,7 @@ private final class HistoryPreviewView: NSView {
 
     func show(_ entry: ClipboardEntry?) {
         guard let entry else {
+            previewLoad?.cancel()
             shownID = nil
             isHidden = true
             return
@@ -551,6 +575,7 @@ private final class HistoryPreviewView: NSView {
         // Reload stays cheap: the original image is read from disk once per selection.
         guard entry.id != shownID else { return }
         shownID = entry.id
+        previewLoad?.cancel()
 
         let app = SourceApp.lookup(entry.sourceBundleID)
         sourceIcon.image = app.icon
@@ -578,10 +603,32 @@ private final class HistoryPreviewView: NSView {
             textScroll.isHidden = true
             imageView.isHidden = false
             kindValue.stringValue = "图片"
-            if let url = entry.imageURL, let original = NSImage(contentsOf: url) {
-                imageView.image = original
-                let rep = original.representations.first
-                sizeValue.stringValue = rep.map { "\($0.pixelsWide) × \($0.pixelsHigh)" } ?? "—"
+            if let url = entry.imageURL {
+                // Show the thumbnail at once and decode a display-sized copy of the
+                // original in the background: reading and drawing a full-size PNG on
+                // the main thread made arrowing through image rows stutter.
+                if let thumbnail = entry.thumbnail {
+                    imageView.image = NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
+                } else {
+                    imageView.image = nil
+                }
+                sizeValue.stringValue = "—"
+                let id = entry.id
+                let maxPixels = Int(max(bounds.width, bounds.height, 400) * (window?.backingScaleFactor ?? 2))
+                previewLoad?.cancel()
+                previewLoad = Task { [weak self] in
+                    let loaded = await Task.detached(priority: .userInitiated) {
+                        Self.loadPreview(url, maxPixelSize: maxPixels)
+                    }.value
+                    guard let self, !Task.isCancelled, self.shownID == id else { return }
+                    guard let loaded else {
+                        self.sizeValue.stringValue = "未保存原图"
+                        return
+                    }
+                    self.imageView.image = NSImage(cgImage: loaded.image,
+                                                   size: NSSize(width: loaded.image.width, height: loaded.image.height))
+                    self.sizeValue.stringValue = "\(loaded.width) × \(loaded.height)"
+                }
             } else if let thumbnail = entry.thumbnail {
                 imageView.image = NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
                 sizeValue.stringValue = "未保存原图"
@@ -640,7 +687,9 @@ private enum SourceApp {
 
 private enum EntryFormat {
     static func condensed(_ text: String) -> String {
-        let collapsed = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        // Only the first 300 characters are shown, so never split a whole 16 KiB
+        // entry for every visible row; 1200 leaves room for collapsed whitespace.
+        let collapsed = text.prefix(1200).split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
         return String(collapsed.prefix(300))
     }
 

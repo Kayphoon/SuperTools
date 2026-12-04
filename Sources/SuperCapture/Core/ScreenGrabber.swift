@@ -83,4 +83,60 @@ public final class ScreenGrabber {
         }
         return frames
     }
+
+    /// Cached for a scroll session: the shareable-content query is an IPC round
+    /// trip to the window server, and the session windows to exclude do not
+    /// change once both of them are on screen.
+    private var regionFilter: (display: CGDirectDisplayID, filter: SCContentFilter, excluded: Int)?
+
+    /// Captures only `selection` (global AppKit points) on the display whose
+    /// frame is `displayFrame`, at that display's backing resolution.
+    ///
+    /// Scroll capture polls five times a second; grabbing every attached
+    /// display in full and cropping afterwards moved tens of megabytes per
+    /// frame for a region that is usually a fraction of one screen. The pixel
+    /// rect is snapped to whole backing pixels so every frame of a session has
+    /// the same size and sampling grid.
+    public func captureRegion(_ selection: CGRect, displayFrame: CGRect,
+                              minimumExcludedWindows: Int) async throws -> CGImage {
+        guard CGPreflightScreenCaptureAccess() else { throw CaptureError.permissionRequired }
+        guard let screen = NSScreen.screens.first(where: { $0.frame == displayFrame }),
+              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+            throw CaptureError.displayUnavailable
+        }
+        let displayID = number.uint32Value
+        let filter: SCContentFilter
+        if let cached = regionFilter, cached.display == displayID, cached.excluded >= minimumExcludedWindows {
+            filter = cached.filter
+        } else {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+                throw CaptureError.displayUnavailable
+            }
+            let own = content.windows.filter {
+                $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
+                    && $0.windowLayer >= NSWindow.Level.screenSaver.rawValue
+            }
+            Diagnostics.log("grabber: region filter excluding \(own.count) own session window(s)")
+            filter = SCContentFilter(display: display, excludingWindows: own)
+            regionFilter = (displayID, filter, own.count)
+        }
+        let scale = max(screen.backingScaleFactor, 1)
+        let local = selection.intersection(displayFrame)
+        guard !local.isNull, local.width >= 1, local.height >= 1 else { throw CaptureError.invalidSelection }
+        // Display-local, top-left origin, snapped to the backing pixel grid.
+        let pixels = CGRect(x: (local.minX - displayFrame.minX) * scale,
+                            y: (displayFrame.maxY - local.maxY) * scale,
+                            width: local.width * scale, height: local.height * scale).integral
+        let configuration = SCStreamConfiguration()
+        configuration.sourceRect = CGRect(x: pixels.minX / scale, y: pixels.minY / scale,
+                                          width: pixels.width / scale, height: pixels.height / scale)
+        configuration.width = Int(pixels.width)
+        configuration.height = Int(pixels.height)
+        configuration.showsCursor = false
+        configuration.capturesAudio = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        try Task.checkCancellation()
+        return image
+    }
 }

@@ -24,7 +24,7 @@ public final class ImageDiskCache {
 
     public init(directory: URL) { self.directory = directory }
 
-    static func hash(_ image: CGImage) throws -> String {
+    nonisolated static func hash(_ image: CGImage) throws -> String {
         guard image.width > 0, image.height > 0, image.width <= 16_384, image.height <= 16_384,
               image.width * image.height <= 64_000_000, let data = image.dataProvider?.data else {
             throw ClipboardError.imageTooLarge
@@ -35,7 +35,7 @@ public final class ImageDiskCache {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    static func thumbnail(_ image: CGImage) throws -> CGImage {
+    nonisolated static func thumbnail(_ image: CGImage) throws -> CGImage {
         let ratio = min(1, 128 / CGFloat(max(image.width, image.height)))
         let width = max(1, Int(CGFloat(image.width) * ratio))
         let height = max(1, Int(CGFloat(image.height) * ratio))
@@ -74,21 +74,29 @@ public final class ImageDiskCache {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
     }
 
-    func save(_ image: CGImage, hash: String, prepareSpace: (Int) throws -> Void) throws -> URL {
-        let url = try url(for: hash)
-        if FileManager.default.fileExists(atPath: url.path) { return url }
+    /// PNG encoding of a full-size capture takes hundreds of milliseconds,
+    /// so callers prepare it off the main thread and hand the bytes in.
+    nonisolated static func pngData(_ image: CGImage) throws -> Data {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
             throw ClipboardError.encodingFailed
         }
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { throw ClipboardError.encodingFailed }
+        return data as Data
+    }
+
+    func save(_ image: CGImage, hash: String, png: Data? = nil,
+              prepareSpace: (Int) throws -> Void) throws -> URL {
+        let url = try url(for: hash)
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        let data = try png ?? Self.pngData(image)
         // Reserve 8 MiB for bounded text and metadata. A single image may never
         // consume the whole directory budget, even before LRU reconciliation.
-        guard data.length <= Self.byteLimit - 8 * 1024 * 1024 else { throw ClipboardError.imageTooLarge }
+        guard data.count <= Self.byteLimit - 8 * 1024 * 1024 else { throw ClipboardError.imageTooLarge }
         try ensureDirectory()
-        try prepareSpace(data.length)
-        try (data as Data).write(to: url, options: .atomic)
+        try prepareSpace(data.count)
+        try data.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         return url
     }

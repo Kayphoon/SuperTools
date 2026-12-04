@@ -32,6 +32,31 @@ struct RendererTests {
         #expect(result.width == 32)
     }
 
+    @Test func testSeparateAndOverlappingMosaicsAllRemoveOriginalPixels() throws {
+        // Several mosaics share one snapshot of the output unless they overlap;
+        // every one of them must still come out flat.
+        let source = try image(width: 64, height: 64, checker: true)
+        let rect = CGRect(x: 0, y: 0, width: 64, height: 64)
+        let marks = [CGRect(x: 0, y: 0, width: 32, height: 32),
+                     CGRect(x: 32, y: 32, width: 32, height: 32),
+                     CGRect(x: 16, y: 16, width: 32, height: 32)]
+        let result = try AnnotationRenderer.render(
+            frames: [DisplayFrame(frame: rect, image: source)], selection: rect,
+            annotations: marks.map { CaptureAnnotation(kind: .mosaic, rect: $0, color: .red, lineWidth: 2) })
+        let bytes = try #require(result.dataProvider?.data)
+        let pointer = try #require(CFDataGetBytePtr(bytes))
+        let stride = result.bytesPerRow
+        func pixel(_ x: Int, _ y: Int) -> UInt8 { pointer[y * stride + x * 4] }
+        // Memory rows are top-first; each probe is a 16x16 cell inside one of
+        // the three marks, whose neighbouring pixels the checkerboard would
+        // otherwise make differ.
+        for (x, y) in [(0, 32), (48, 0), (24, 24)] {
+            let cellX = x - x % 16, cellY = y - y % 16
+            #expect(pixel(cellX, cellY) == pixel(cellX + 1, cellY))
+            #expect(pixel(cellX, cellY) == pixel(cellX, cellY + 1))
+        }
+    }
+
     @Test func testMixedScaleDisplaysComposeAtHighestScale() throws {
         let first = DisplayFrame(frame: CGRect(x: -16, y: 0, width: 16, height: 16),
                                  image: try image(width: 32, height: 32))

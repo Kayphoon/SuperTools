@@ -80,7 +80,7 @@ final class Updater {
 
     private static let repository = "Kayphoon/SuperTools"
     private static let zipName = "SuperTools-macos-arm64.zip"
-    private static let bundleIdentifier = "com.supertools.app"
+    private nonisolated static let bundleIdentifier = "com.supertools.app"
 
     private struct GitHubRelease: Decodable {
         struct Asset: Decodable {
@@ -246,18 +246,23 @@ final class Updater {
             let zipFile = directory.appendingPathComponent(Self.zipName)
             try await download(pending.zipURL, to: zipFile)
             let expected = try await fetchChecksum(pending.checksumURL)
-            let actual = try sha256(of: zipFile)
-            guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
-                throw UpdateError.checksumMismatch
-            }
-
             let extractDirectory = directory.appendingPathComponent("extracted", isDirectory: true)
-            try fileManager.createDirectory(at: extractDirectory, withIntermediateDirectories: true)
-            guard runProcess("/usr/bin/ditto", ["-x", "-k", zipFile.path, extractDirectory.path]).status == 0 else {
-                throw UpdateError.processFailed("解压")
-            }
-            let app = extractDirectory.appendingPathComponent("SuperTools.app")
-            try verifyApp(app, version: pending.version)
+            let version = pending.version
+            // Hashing the archive, unpacking it and `codesign --verify --deep`
+            // take seconds; this class lives on the main actor, so they used to
+            // freeze the menu bar, hotkeys and any open capture overlay while an
+            // update was staged in the background. They run detached now.
+            try await Task.detached(priority: .utility) {
+                let actual = try Self.sha256(of: zipFile)
+                guard actual.caseInsensitiveCompare(expected) == .orderedSame else {
+                    throw UpdateError.checksumMismatch
+                }
+                try FileManager.default.createDirectory(at: extractDirectory, withIntermediateDirectories: true)
+                guard Self.runProcess("/usr/bin/ditto", ["-x", "-k", zipFile.path, extractDirectory.path]).status == 0 else {
+                    throw UpdateError.processFailed("解压")
+                }
+                try Self.verifyApp(extractDirectory.appendingPathComponent("SuperTools.app"), version: version)
+            }.value
 
             let marker = try JSONEncoder().encode(StagingMarker(version: pending.version))
             try marker.write(to: directory.appendingPathComponent("ready.json"), options: .atomic)
@@ -270,7 +275,7 @@ final class Updater {
         }
     }
 
-    private func verifyApp(_ app: URL, version: String) throws {
+    private nonisolated static func verifyApp(_ app: URL, version: String) throws {
         guard let bundle = Bundle(path: app.path),
               bundle.bundleIdentifier == Self.bundleIdentifier,
               VersionCompare.normalized(bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") == version else {
@@ -290,7 +295,7 @@ final class Updater {
 
     /// The first `Authority=` line of a code signature, or nil for ad-hoc
     /// signatures, which have no authority to compare.
-    private func signingAuthority(of path: String) -> String? {
+    private nonisolated static func signingAuthority(of path: String) -> String? {
         let result = runProcess("/usr/bin/codesign", ["-dv", "--verbose=2", path])
         guard !result.output.contains("Signature=adhoc") else { return nil }
         return result.output.split(separator: "\n").first { $0.hasPrefix("Authority=") }.map(String.init)
@@ -443,7 +448,7 @@ final class Updater {
         try FileManager.default.moveItem(at: temporary, to: destination)
     }
 
-    private func sha256(of file: URL) throws -> String {
+    private nonisolated static func sha256(of file: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var hasher = SHA256()
@@ -453,7 +458,7 @@ final class Updater {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private func runProcess(_ tool: String, _ arguments: [String]) -> (status: Int32, output: String) {
+    private nonisolated static func runProcess(_ tool: String, _ arguments: [String]) -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments

@@ -49,10 +49,19 @@ public enum AnnotationRenderer {
             context.draw(crop, in: intersection)
         }
         // Redactions go first so a later rectangle cannot reveal their source pixels.
+        // Snapshotting the context copies the whole output bitmap, so take one
+        // snapshot and refresh it only when a mosaic overlaps one already drawn
+        // (it must then sample the already-pixelated pixels, as before).
+        var snapshot: CGImage?
+        var pixelated: [CGRect] = []
         for annotation in annotations where annotation.kind == .mosaic {
             let rect = annotation.rect.intersection(selection)
-            guard !rect.isNull, rect.width >= 1, rect.height >= 1,
-                  let current = context.makeImage() else { continue }
+            guard !rect.isNull, rect.width >= 1, rect.height >= 1 else { continue }
+            if snapshot == nil || pixelated.contains(where: { $0.insetBy(dx: -2, dy: -2).intersects(rect) }) {
+                snapshot = context.makeImage()
+            }
+            guard let current = snapshot else { continue }
+            pixelated.append(rect)
             let pixelRect = SelectionGeometry.pixels(for: rect, screen: selection,
                                                      width: Int(width), height: Int(height))
             guard let crop = current.cropping(to: pixelRect),

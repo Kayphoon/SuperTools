@@ -176,6 +176,52 @@ struct ClipboardTests {
         }
     }
 
+    @MainActor
+    @Test func testExternalImageIsPreparedInBackgroundAndKeepsCopyOrder() async throws {
+        let directory = temporaryDirectory()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer {
+            pasteboard.releaseGlobally()
+            cleanup(directory)
+        }
+        let store = try ClipboardStore(directory: directory)
+        let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
+        let png = try #require(NSBitmapImageRep(cgImage: try image(7)).representation(using: .png, properties: [:]))
+        pasteboard.clearContents()
+        pasteboard.setData(png, forType: .png)
+        monitor.poll()
+        // A text copied while the image is still being prepared lands after it.
+        pasteboard.clearContents()
+        pasteboard.setString("after the image", forType: .string)
+        monitor.poll()
+        await monitor.drain()
+        #expect(store.entries.map(\.kind) == [.text, .image])
+        #expect(store.entries.first?.text == "after the image")
+        #expect(store.entries.last?.thumbnail != nil)
+    }
+
+    @MainActor
+    @Test func testBackgroundCopyWritesPNGAndMatchesSynchronousID() async throws {
+        let directory = temporaryDirectory()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer {
+            pasteboard.releaseGlobally()
+            cleanup(directory)
+        }
+        let store = try ClipboardStore(directory: directory)
+        try store.setImagePersistenceEnabled(true)
+        let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
+        let source = try image(3)
+        let id = try #require(try await monitor.copyImageInBackground(source))
+        monitor.poll()
+        #expect(store.entries.map(\.id) == [id])
+        #expect(try store.recordImage(source) == id)
+        let data = try #require(pasteboard.data(forType: .png))
+        // The cached original is the very PNG that went to the pasteboard.
+        let cached = try #require(store.entries.first?.imageURL)
+        #expect(try Data(contentsOf: cached) == data)
+    }
+
     @Test func testMonitorArchivesOrdinaryExternalTextAndMovesDuplicatesToFront() async throws {
         try await MainActor.run {
             let directory = temporaryDirectory()
