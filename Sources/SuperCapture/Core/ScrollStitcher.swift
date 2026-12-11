@@ -38,10 +38,13 @@ public struct GrayFrame: Equatable {
 ///    fall on whitespace used to "match" a wrong offset with a perfect score
 ///    and silently drop or repeat a slice of the page.
 /// 3. **Robust, unique minimum.** Each shift is scored by the mean absolute
-///    difference of its best three quarters of sample rows (so a few rows
-///    under a translucent bar or an animation cannot sink the true shift),
-///    and the winner must beat every shift that is not its immediate
-///    neighbour by a clear margin. Immediate neighbours are excluded from
+///    difference of its best nine tenths of sample rows (so a few rows under
+///    a translucent bar or an animation cannot sink the true shift), and the
+///    winner must beat every shift that is not its immediate neighbour by a
+///    clear margin. Discarding more rows than that hurts repetitive layouts
+///    such as chat bubbles and lists: there the only rows that tell two
+///    bubbles apart are their few text rows, and a trimmed mean that drops
+///    them sees every bubble as the same and can no longer pick one. Immediate neighbours are excluded from
 ///    that comparison because live scrolling routinely leaves content between
 ///    two pixel rows, where the shifts on either side match almost equally.
 public enum ScrollStitcher {
@@ -60,15 +63,20 @@ public enum ScrollStitcher {
         /// already captured: the fixed header, or rows at the top that do not
         /// agree with `previous` at the found shift (a translucent bar).
         public let paintTop: Int
+        /// Trailing rows of `current` that must not be painted over content
+        /// already captured: the fixed footer (a chat input box, a toolbar),
+        /// or rows at the bottom that disagree with `previous` at the shift.
+        public let paintBottom: Int
 
         public init(dy: Int?, bestScore: Double, runnerUpScore: Double,
-                    fixedTop: Int = 0, fixedBottom: Int = 0, paintTop: Int = 0) {
+                    fixedTop: Int = 0, fixedBottom: Int = 0, paintTop: Int = 0, paintBottom: Int = 0) {
             self.dy = dy
             self.bestScore = bestScore
             self.runnerUpScore = runnerUpScore
             self.fixedTop = fixedTop
             self.fixedBottom = fixedBottom
             self.paintTop = paintTop
+            self.paintBottom = paintBottom
         }
     }
 
@@ -135,7 +143,7 @@ public enum ScrollStitcher {
 
         func reject(_ best: Double = .infinity, _ second: Double = .infinity) -> Match {
             Match(dy: nil, bestScore: best, runnerUpScore: second,
-                  fixedTop: fixedTop, fixedBottom: fixedBottom, paintTop: fixedTop)
+                  fixedTop: fixedTop, fixedBottom: fixedBottom, paintTop: fixedTop, paintBottom: fixedBottom)
         }
 
         // 2. Textured sample rows from the scrolling body of `previous`.
@@ -179,9 +187,10 @@ public enum ScrollStitcher {
                 valid += 1
             }
             guard valid >= minValid else { continue }
-            // Mean of the best three quarters: a few rows under an overlay
-            // or an animation must not sink the true alignment.
-            let keep = max(minValid, (valid * 3 + 3) / 4)
+            // Mean of the best nine tenths: a few rows under an overlay or an
+            // animation must not sink the true alignment, yet the text rows
+            // that tell repeated bubbles or list items apart must stay in.
+            let keep = max(minValid, (valid * 9 + 9) / 10)
             var kept = Array(perRow[0..<valid])
             kept.sort()
             var total = 0
@@ -198,8 +207,11 @@ public enum ScrollStitcher {
             second = min(second, scores[index])
         }
         // The winner must be near-exact and clearly better than any other
-        // alignment; uniform, repetitive or unrelated content fails here.
-        guard best <= 20, second - best >= max(3, best * 0.6) else { return reject(best, second) }
+        // alignment; uniform, truly repeated or unrelated content fails here.
+        // On screen content the true shift usually scores exactly 0, so even
+        // a small absolute lead is decisive there; a blurrier winner (content
+        // resting between pixel rows) must lead in proportion to its score.
+        guard best <= 20, second - best >= max(0.75, best * 0.6) else { return reject(best, second) }
 
         // Rows at the top of `current` that disagree with `previous` at the
         // found shift sit on top of the content (a sticky or translucent bar)
@@ -216,55 +228,107 @@ public enum ScrollStitcher {
             }
             paintTop = max(fixedTop, lastMismatch)
         }
+        // The same at the bottom when the content moved down (scrolling up):
+        // a chat input box or a translucent bottom bar.
+        var paintBottom = fixedBottom
+        if bestDy < 0 {
+            let cap = min(height / 3, height + bestDy)
+            var lastMismatch = 0
+            if cap > 0 {
+                for offset in 0..<cap {
+                    let row = height - 1 - offset
+                    if rowDifference(row + bestDy, row) > overlayRowTolerance { lastMismatch = offset + 1 }
+                }
+            }
+            paintBottom = max(fixedBottom, lastMismatch)
+        }
         return Match(dy: bestDy, bestScore: best, runnerUpScore: second,
-                     fixedTop: fixedTop, fixedBottom: fixedBottom, paintTop: paintTop)
+                     fixedTop: fixedTop, fixedBottom: fixedBottom, paintTop: paintTop, paintBottom: paintBottom)
     }
 
     /// Where one matched frame goes on the stitched canvas.
     ///
     /// All values are rows in placement space (0 = top of the first frame).
     public struct Layout: Equatable {
-        /// Rows of the old canvas to keep, from its top (scrolling back up
-        /// trims what was captured below the current viewport).
+        /// Rows trimmed off the top of the old canvas, and how many of its
+        /// rows are kept below that (scrolling back against the capture
+        /// direction trims what was captured past the current viewport).
+        public let keptCanvasTop: Int
         public let keptCanvasHeight: Int
         /// Top and height of the new canvas.
         public let canvasTop: Int
         public let canvasHeight: Int
         /// Where the new frame's top row sits.
         public let frameTop: Int
-        /// First row of the new frame that is painted; rows above it are
-        /// sticky/translucent bars covering content already on the canvas.
+        /// Rows at the top and bottom of the new frame that are not painted:
+        /// bars covering content that is already on the canvas.
         public let frameSourceTop: Int
+        public let frameSourceBottom: Int
+        /// Capture direction after this frame: +1 down, -1 up, 0 not yet known.
+        public let direction: Int
+
+        public init(keptCanvasTop: Int = 0, keptCanvasHeight: Int, canvasTop: Int, canvasHeight: Int,
+                    frameTop: Int, frameSourceTop: Int, frameSourceBottom: Int = 0, direction: Int) {
+            self.keptCanvasTop = keptCanvasTop
+            self.keptCanvasHeight = keptCanvasHeight
+            self.canvasTop = canvasTop
+            self.canvasHeight = canvasHeight
+            self.frameTop = frameTop
+            self.frameSourceTop = frameSourceTop
+            self.frameSourceBottom = frameSourceBottom
+            self.direction = direction
+        }
     }
+
+    /// How far the viewport must move from where the session started before
+    /// the capture direction is taken as known; smaller moves are jitter.
+    static let directionThreshold = 16
 
     /// Plans how the next frame is composited. Pure arithmetic, so the
     /// session's CoreGraphics step stays trivial and this stays testable.
+    ///
+    /// The capture grows in either direction. The first clear move away from
+    /// the starting position sets the direction: scrolling down captures
+    /// downward, scrolling up (a chat history, a page read from its end)
+    /// captures upward. Moving back against that direction undoes overshoot:
+    /// what was captured past the current viewport is trimmed, and moving on
+    /// again re-appends it. Before this, moving up always trimmed the bottom,
+    /// so a capture made by scrolling up never grew past one frame.
     public static func layout(canvasTop: Int, canvasHeight: Int, lastFrameTop: Int,
-                              frameHeight: Int, dy: Int, paintTop: Int) -> Layout {
+                              frameHeight: Int, dy: Int, paintTop: Int, paintBottom: Int = 0,
+                              direction: Int = 0) -> Layout {
         let frameTop = lastFrameTop + dy
-        var kept = canvasHeight
-        // Scrolling back up undoes overshoot: everything captured below the
-        // current viewport's bottom edge is trimmed off the canvas, so the
-        // user can back out of an unwanted tail instead of restarting.
-        if dy < 0 {
-            let currentBottom = frameTop + frameHeight
-            if currentBottom > canvasTop, currentBottom < canvasTop + canvasHeight {
-                kept = currentBottom - canvasTop
-            }
+        let frameBottom = frameTop + frameHeight
+        var direction = direction
+        if direction == 0, abs(frameTop) >= directionThreshold {
+            direction = frameTop > 0 ? 1 : -1
         }
-        let newTop = min(canvasTop, frameTop)
-        let newBottom = max(canvasTop + kept, frameTop + frameHeight)
-        // A frame at or above the canvas top brings its header along: that is
-        // where a header belongs. Anywhere lower, the frame's top bar would
-        // cover content captured earlier, so it is skipped — but never past
-        // the old canvas bottom, or a slice would be left empty.
+        var keptTop = canvasTop
+        var keptBottom = canvasTop + canvasHeight
+        if direction > 0, dy < 0, frameBottom > keptTop, frameBottom < keptBottom {
+            keptBottom = frameBottom
+        }
+        if direction < 0, dy > 0, frameTop > keptTop, frameTop < keptBottom {
+            keptTop = frameTop
+        }
+        let newTop = min(keptTop, frameTop)
+        let newBottom = max(keptBottom, frameBottom)
+        // A frame that reaches past an end of the canvas brings that end's
+        // bar along: that is where a header or footer belongs. Elsewhere its
+        // bars would cover content captured earlier, so they are skipped,
+        // but never past what the kept canvas covers, or a slice would be
+        // left empty.
         var sourceTop = 0
-        if frameTop > canvasTop {
-            let covered = max(0, canvasTop + kept - frameTop)
-            sourceTop = min(max(0, paintTop), covered, frameHeight)
+        if frameTop > keptTop {
+            sourceTop = min(max(0, paintTop), max(0, keptBottom - frameTop), frameHeight)
         }
-        return Layout(keptCanvasHeight: kept, canvasTop: newTop, canvasHeight: newBottom - newTop,
-                      frameTop: frameTop, frameSourceTop: sourceTop)
+        var sourceBottom = 0
+        if frameBottom < keptBottom {
+            sourceBottom = min(max(0, paintBottom), max(0, frameBottom - keptTop), frameHeight - sourceTop)
+        }
+        return Layout(keptCanvasTop: keptTop - canvasTop, keptCanvasHeight: keptBottom - keptTop,
+                      canvasTop: newTop, canvasHeight: newBottom - newTop, frameTop: frameTop,
+                      frameSourceTop: sourceTop, frameSourceBottom: sourceBottom, direction: direction)
     }
 
     /// Mean absolute pixel difference over a sparse sample grid.
