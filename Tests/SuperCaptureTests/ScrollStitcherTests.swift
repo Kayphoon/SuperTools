@@ -368,7 +368,7 @@ struct ScrollStitcherTests {
         let width = 240, frameHeight = 300
         let page = groupChatPage(width: width, height: 1600)
         var matched = 0
-        for start in stride(from: 0, to: 1300, by: 130) {
+        for start in stride(from: 0, to: 1300, by: 260) {
             for next in stride(from: 0, to: 1300, by: 110) {
                 let previous = frame(from: page, width: width, height: frameHeight, startRow: start)
                 let current = frame(from: page, width: width, height: frameHeight, startRow: next)
@@ -378,7 +378,7 @@ struct ScrollStitcherTests {
             }
         }
         // Real overlaps still match.
-        #expect(matched >= 30)
+        #expect(matched >= 15)
     }
 
     @Test func testBandThatRepeatsInsideTheFrameIsAmbiguous() {

@@ -364,9 +364,13 @@ public enum ScrollStitcher {
         let needed = max(4, (rows.count * 4 + 4) / 5)
         guard needed <= rows.count else { return false }
         let colCount = cols.count
-        let span = bodyBottom - bodyTop
+        // `rows` ascends, so only offsets inside these bounds can keep
+        // `needed` of them in the body.
+        let lowest = bodyTop - rows[rows.count - needed]
+        let highest = bodyBottom - 1 - rows[needed - 1]
+        guard lowest <= highest else { return false }
         var perRow = [Int](repeating: 0, count: rows.count)
-        for offset in -span...span where abs(offset) >= 2 {
+        for offset in lowest...highest where abs(offset) >= 2 {
             var valid = 0
             for row in rows {
                 let other = row + offset
@@ -380,12 +384,11 @@ public enum ScrollStitcher {
                 valid += 1
             }
             guard valid >= needed else { continue }
-            let keep = max(1, (valid * 9 + 9) / 10)
-            var kept = Array(perRow[0..<valid])
-            kept.sort()
+            let keep = min(valid, max(1, (valid * 9 + 9) / 10))
+            perRow[0..<valid].sort()
             var total = 0
-            for index in 0..<min(keep, valid) { total += kept[index] }
-            if Double(total) / Double(min(keep, valid) * colCount) <= limit { return true }
+            for index in 0..<keep { total += perRow[index] }
+            if Double(total) / Double(keep * colCount) <= limit { return true }
         }
         return false
     }
