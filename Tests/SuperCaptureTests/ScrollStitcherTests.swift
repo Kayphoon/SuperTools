@@ -204,7 +204,7 @@ struct ScrollStitcherTests {
         let plan = ScrollStitcher.layout(canvasTop: 0, canvasHeight: 300, lastFrameTop: 0,
                                          frameHeight: 300, dy: 120, paintTop: 40)
         #expect(plan == ScrollStitcher.Layout(keptCanvasHeight: 300, canvasTop: 0, canvasHeight: 420,
-                                              frameTop: 120, frameSourceTop: 40))
+                                              frameTop: 120, frameSourceTop: 40, direction: 1))
     }
 
     @Test func testLayoutNeverLeavesAGap() {
@@ -221,15 +221,111 @@ struct ScrollStitcherTests {
         let plan = ScrollStitcher.layout(canvasTop: 0, canvasHeight: 700, lastFrameTop: 400,
                                          frameHeight: 300, dy: -150, paintTop: 40)
         #expect(plan == ScrollStitcher.Layout(keptCanvasHeight: 550, canvasTop: 0, canvasHeight: 550,
-                                              frameTop: 250, frameSourceTop: 40))
+                                              frameTop: 250, frameSourceTop: 40, direction: 1))
     }
 
     @Test func testLayoutAboveCanvasPaintsWholeFrame() {
         let plan = ScrollStitcher.layout(canvasTop: 0, canvasHeight: 300, lastFrameTop: 0,
                                          frameHeight: 300, dy: -100, paintTop: 40)
-        // The viewport's bottom is now at row 200, so the tail below it is
-        // trimmed as for any scroll back; the frame extends the canvas upward.
-        #expect(plan == ScrollStitcher.Layout(keptCanvasHeight: 200, canvasTop: -100, canvasHeight: 300,
-                                              frameTop: -100, frameSourceTop: 0))
+        // The first move is upward, so this is an upward capture: nothing is
+        // trimmed and the frame, header included, extends the canvas upward.
+        #expect(plan == ScrollStitcher.Layout(keptCanvasHeight: 300, canvasTop: -100, canvasHeight: 400,
+                                              frameTop: -100, frameSourceTop: 0, direction: -1))
+    }
+
+    @Test func testUpwardCaptureKeepsGrowing() {
+        // Scrolling up from the start, frame after frame. Every upward move
+        // used to trim the bottom by as much as it added on top, so the canvas
+        // stayed one frame tall for the whole session.
+        var canvasTop = 0, canvasHeight = 300, lastFrameTop = 0, direction = 0
+        for _ in 0..<5 {
+            let plan = ScrollStitcher.layout(canvasTop: canvasTop, canvasHeight: canvasHeight,
+                                             lastFrameTop: lastFrameTop, frameHeight: 300, dy: -90,
+                                             paintTop: 0, paintBottom: 50, direction: direction)
+            canvasTop = plan.canvasTop
+            canvasHeight = plan.canvasHeight
+            lastFrameTop = plan.frameTop
+            direction = plan.direction
+            // The input box at the bottom of each new frame is not painted
+            // over the messages captured before it.
+            #expect(plan.frameSourceBottom == 50)
+        }
+        #expect(direction == -1)
+        #expect(canvasTop == -450)
+        #expect(canvasHeight == 750)
+    }
+
+    @Test func testUpwardCaptureUndoesOvershootFromTheTop() {
+        // Upward capture at rows -300..<300; scrolling back down 100 trims the
+        // top 100 rows instead of the bottom.
+        let plan = ScrollStitcher.layout(canvasTop: -300, canvasHeight: 600, lastFrameTop: -300,
+                                         frameHeight: 300, dy: 100, paintTop: 0, paintBottom: 0, direction: -1)
+        #expect(plan == ScrollStitcher.Layout(keptCanvasTop: 100, keptCanvasHeight: 500, canvasTop: -200,
+                                              canvasHeight: 500, frameTop: -200, frameSourceTop: 0,
+                                              frameSourceBottom: 0, direction: -1))
+    }
+
+    @Test func testSmallJitterDoesNotSetTheDirection() {
+        let plan = ScrollStitcher.layout(canvasTop: 0, canvasHeight: 300, lastFrameTop: 0,
+                                         frameHeight: 300, dy: -4, paintTop: 0)
+        #expect(plan.direction == 0)
+        #expect(plan.keptCanvasHeight == 300)
+        #expect(plan.canvasHeight == 304)
+    }
+
+    /// Chat-like page: alternating left and right bubbles of the same few
+    /// heights, each holding a line or two of distinct text. Rows repeat
+    /// structurally everywhere except in the text.
+    private func chatPage(width: Int, height: Int, identicalText: Bool = false) -> [UInt8] {
+        var pixels = [UInt8](repeating: 245, count: width * height)
+        var y = 0
+        var index = 0
+        while y < height {
+            let bubble = index % 3 == 0 ? 96 : 64
+            let left = index % 2 == 0
+            let x0 = left ? width / 8 : width * 3 / 8
+            let x1 = left ? width * 5 / 8 : width * 7 / 8
+            var state = UInt32(identicalText ? 7 : index &+ 1) &* 2_654_435_761 &+ 2_246_822_519
+            func next() -> UInt32 {
+                state = state &* 1_664_525 &+ 1_013_904_223
+                return state >> 24
+            }
+            for row in (y + 8)..<min(y + bubble - 8, height) {
+                let textRow = (row - y - 14) % 32 < 12 && row - y >= 14
+                for col in x0..<x1 {
+                    var value: UInt8 = left ? 255 : 150
+                    if textRow, col > x0 + 8, col < x1 - 8, next() % 3 == 0 { value = UInt8(20 + next() % 90) }
+                    pixels[row * width + col] = value
+                }
+                let avatar = left ? (width / 32)..<(width / 10) : (width * 9 / 10)..<(width * 31 / 32)
+                for col in avatar { pixels[row * width + col] = 120 }
+            }
+            y += bubble
+            index += 1
+        }
+        return pixels
+    }
+
+    @Test func testChatBubblesMatchTheTrueShiftOnly() {
+        let width = 240, frameHeight = 300
+        let page = chatPage(width: width, height: 1200)
+        for (start, dy) in [(100, 120), (400, 40), (700, -132), (500, -64)] {
+            let previous = frame(from: page, width: width, height: frameHeight, startRow: start)
+            let current = frame(from: page, width: width, height: frameHeight, startRow: start + dy)
+            // The old matcher accepted the wrong bubble whenever two shifts
+            // scored within a few levels of each other.
+            #expect(ScrollStitcher.verticalOffset(previous: previous, current: current) == dy)
+        }
+    }
+
+    @Test func testIdenticalRepeatsAreRejectedNotGuessed() {
+        let width = 240, frameHeight = 300
+        let page = chatPage(width: width, height: 1200, identicalText: true)
+        let previous = frame(from: page, width: width, height: frameHeight, startRow: 192)
+        let current = frame(from: page, width: width, height: frameHeight, startRow: 192 + 64)
+        // Every bubble pair repeats exactly, so no shift is trustworthy; the
+        // only wrong answer is a confident wrong number.
+        let dy = ScrollStitcher.verticalOffset(previous: previous, current: current)
+        #expect(dy == nil || dy == 64)
     }
 }

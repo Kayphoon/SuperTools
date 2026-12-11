@@ -118,7 +118,8 @@ final class ScrollCaptureController {
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        tick()
+        // No immediate tick: the overlay's dim panels were ordered out just
+        // before this and can still be on screen for the first photograph.
     }
 
     /// Tears down UI and timers without invoking either callback.
@@ -342,6 +343,8 @@ final class ScrollCaptureController {
         var lastGray: GrayFrame?
         var frameWidth = 0
         var frameHeight = 0
+        var direction = 0         // +1 capturing downward, -1 upward, 0 unknown
+        var stitchedFrames = 0    // frames matched onto the first one
     }
 
     fileprivate enum StitchOutcome: @unchecked Sendable {
@@ -373,6 +376,18 @@ final class ScrollCaptureController {
         if stillness < 1.2 { return .unchanged }
         let match = ScrollStitcher.match(previous: lastGray, current: gray)
         guard let dy = match.dy else {
+            if state.stitchedFrames == 0 {
+                // Nothing is stitched yet, so the first photograph is the odd
+                // one out (taken while the overlay was still fading, or a
+                // page still settling). Start over from this frame instead of
+                // comparing every later frame against it and never matching.
+                state.canvasImage = frame
+                state.canvasTop = 0
+                state.lastFrameTop = 0
+                state.lastGray = gray
+                return .updated(state, thumbnail: thumbnail(from: frame),
+                                log: "scroll: first frame replaced best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore))")
+            }
             return .noMatch("scroll: no match stillness=\(fmt(stillness)) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) fixedTop=\(match.fixedTop) fixedBottom=\(match.fixedBottom) canvasHeight=\(state.canvasImage?.height ?? 0)")
         }
         guard dy != 0 else { return .unchanged }
@@ -380,23 +395,26 @@ final class ScrollCaptureController {
 
         let plan = ScrollStitcher.layout(canvasTop: state.canvasTop, canvasHeight: canvasImage.height,
                                          lastFrameTop: state.lastFrameTop, frameHeight: frameHeight,
-                                         dy: dy, paintTop: match.paintTop)
+                                         dy: dy, paintTop: match.paintTop, paintBottom: match.paintBottom,
+                                         direction: state.direction)
         guard plan.canvasHeight <= maxHeight, plan.canvasHeight * frameWidth <= maxPixelCount else {
             return .full(state)
         }
         var kept = canvasImage
-        if plan.keptCanvasHeight < canvasImage.height {
+        if plan.keptCanvasTop > 0 || plan.keptCanvasHeight < canvasImage.height {
             // CGImage cropping uses top-left pixel coordinates.
-            guard let trimmed = canvasImage.cropping(to: CGRect(x: 0, y: 0, width: frameWidth,
+            guard let trimmed = canvasImage.cropping(to: CGRect(x: 0, y: plan.keptCanvasTop, width: frameWidth,
                                                                 height: plan.keptCanvasHeight)) else {
                 return .unchanged
             }
             kept = trimmed
         }
         var source = frame
-        if plan.frameSourceTop > 0 {
-            guard let cropped = frame.cropping(to: CGRect(x: 0, y: plan.frameSourceTop, width: frameWidth,
-                                                          height: frameHeight - plan.frameSourceTop)) else {
+        if plan.frameSourceTop > 0 || plan.frameSourceBottom > 0 {
+            let sourceHeight = frameHeight - plan.frameSourceTop - plan.frameSourceBottom
+            guard sourceHeight > 0,
+                  let cropped = frame.cropping(to: CGRect(x: 0, y: plan.frameSourceTop, width: frameWidth,
+                                                          height: sourceHeight)) else {
                 return .unchanged
             }
             source = cropped
@@ -409,7 +427,7 @@ final class ScrollCaptureController {
         }
         // CGContext origin is bottom-left; convert top-origin placements.
         let newHeight = plan.canvasHeight
-        let keptTop = state.canvasTop - plan.canvasTop
+        let keptTop = state.canvasTop + plan.keptCanvasTop - plan.canvasTop
         context.draw(kept, in: CGRect(x: 0, y: newHeight - keptTop - kept.height,
                                       width: frameWidth, height: kept.height))
         let sourceTop = plan.frameTop + plan.frameSourceTop - plan.canvasTop
@@ -420,8 +438,10 @@ final class ScrollCaptureController {
         state.canvasTop = plan.canvasTop
         state.lastFrameTop = plan.frameTop
         state.lastGray = gray
+        state.direction = plan.direction
+        state.stitchedFrames += 1
         return .updated(state, thumbnail: thumbnail(from: merged),
-                        log: "scroll: stitched dy=\(dy) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) fixedTop=\(match.fixedTop) fixedBottom=\(match.fixedBottom) skipTop=\(plan.frameSourceTop) canvasHeight=\(merged.height)")
+                        log: "scroll: stitched dy=\(dy) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) fixedTop=\(match.fixedTop) fixedBottom=\(match.fixedBottom) skipTop=\(plan.frameSourceTop) skipBottom=\(plan.frameSourceBottom) direction=\(plan.direction) canvasHeight=\(merged.height)")
     }
 
     private nonisolated static func fmt(_ value: Double) -> String {
