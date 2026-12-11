@@ -167,7 +167,9 @@ public enum ScrollStitcher {
         }
 
         // 3. Score every shift that keeps a real overlap inside the body.
-        let minOverlap = max(24, bodyHeight / 5)
+        // A quarter of the body: thinner overlaps hold too few rows to tell
+        // one chat message from the next.
+        let minOverlap = max(24, bodyHeight / 4)
         let maxShift = bodyHeight - minOverlap
         guard maxShift >= 1 else { return reject() }
         let minValid = min(rows.count, max(6, rows.count / 8))
@@ -211,7 +213,28 @@ public enum ScrollStitcher {
         // On screen content the true shift usually scores exactly 0, so even
         // a small absolute lead is decisive there; a blurrier winner (content
         // resting between pixel rows) must lead in proportion to its score.
-        guard best <= 20, second - best >= max(0.75, best * 0.6) else { return reject(best, second) }
+        let margin = max(0.75, best * 0.6)
+        guard best <= 20, second - best >= margin else { return reject(best, second) }
+
+        // The rows that agreed must not also agree somewhere else inside
+        // either frame. A chat repeats a sender's avatar and name row every
+        // few messages, so after a fast scroll that left no real overlap, a
+        // thin band of avatar and name rows can line up with a different
+        // message at the edge of the search range and still beat every other
+        // shift by a wide margin. If that band repeats inside the frame
+        // itself, the match says nothing about where the content went.
+        let overlapRows = rows.filter { $0 - bestDy >= bodyTop && $0 - bestDy < bodyBottom }
+        let limit = best + margin
+        if bandRepeats(prev, width: width, rows: overlapRows, cols: cols,
+                       bodyTop: bodyTop, bodyBottom: bodyBottom, limit: limit)
+            || bandRepeats(cur, width: width, rows: overlapRows.map { $0 - bestDy }, cols: cols,
+                           bodyTop: bodyTop, bodyBottom: bodyBottom, limit: limit) {
+            return reject(best, second)
+        }
+        // A thin overlap is only trusted when it agrees almost exactly. Real
+        // scrolled content scores 0 there; a blurrier fit over so few rows is
+        // more often two different messages that look alike.
+        if (bodyHeight - abs(bestDy)) * 2 < bodyHeight, best > 1.5 { return reject(best, second) }
 
         // Rows at the top of `current` that disagree with `previous` at the
         // found shift sit on top of the content (a sticky or translucent bar)
@@ -329,6 +352,45 @@ public enum ScrollStitcher {
         return Layout(keptCanvasTop: keptTop - canvasTop, keptCanvasHeight: keptBottom - keptTop,
                       canvasTop: newTop, canvasHeight: newBottom - newTop, frameTop: frameTop,
                       frameSourceTop: sourceTop, frameSourceBottom: sourceBottom, direction: direction)
+    }
+
+    /// Whether the band made of `rows` of one frame matches the same frame at
+    /// another offset, scored like a shift in `match` (trimmed mean of the
+    /// best nine tenths of rows) over offsets that keep at least four fifths
+    /// of the band inside the body.
+    static func bandRepeats(_ pixels: [UInt8], width: Int, rows: [Int], cols: [Int],
+                            bodyTop: Int, bodyBottom: Int, limit: Double) -> Bool {
+        guard !rows.isEmpty else { return false }
+        let needed = max(4, (rows.count * 4 + 4) / 5)
+        guard needed <= rows.count else { return false }
+        let colCount = cols.count
+        // `rows` ascends, so only offsets inside these bounds can keep
+        // `needed` of them in the body.
+        let lowest = bodyTop - rows[rows.count - needed]
+        let highest = bodyBottom - 1 - rows[needed - 1]
+        guard lowest <= highest else { return false }
+        var perRow = [Int](repeating: 0, count: rows.count)
+        for offset in lowest...highest where abs(offset) >= 2 {
+            var valid = 0
+            for row in rows {
+                let other = row + offset
+                guard other >= bodyTop, other < bodyBottom else { continue }
+                let baseA = row * width, baseB = other * width
+                var sum = 0
+                for col in cols {
+                    sum += abs(Int(pixels[baseA + col]) - Int(pixels[baseB + col]))
+                }
+                perRow[valid] = sum
+                valid += 1
+            }
+            guard valid >= needed else { continue }
+            let keep = min(valid, max(1, (valid * 9 + 9) / 10))
+            perRow[0..<valid].sort()
+            var total = 0
+            for index in 0..<keep { total += perRow[index] }
+            if Double(total) / Double(keep * colCount) <= limit { return true }
+        }
+        return false
     }
 
     /// Mean absolute pixel difference over a sparse sample grid.

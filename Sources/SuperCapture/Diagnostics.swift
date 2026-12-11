@@ -32,23 +32,37 @@ public enum Diagnostics {
     /// Blocks until every queued line is on disk; call before `exit`.
     public static func flush() { queue.sync {} }
 
+    /// The previous log, kept when the current one reaches `byteLimit`.
+    public static let previousLogURL: URL = directory.appendingPathComponent("runtime.1.log")
+
     private static func write(_ message: String, at date: Date) {
         let line = "[\(formatter.string(from: date))] \(message)\n"
         guard let data = line.data(using: .utf8) else { return }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        let size = (try? logURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        if size > byteLimit {
-            try? FileManager.default.removeItem(at: logURL)
-        }
-
+        // The size comes from the open file, not from URL resource values,
+        // which can be cached on the URL object and go stale. A stale size
+        // over the limit deleted the file on every line, and even a correct
+        // one threw a whole session's lines away at the limit.
         if let handle = try? FileHandle(forWritingTo: logURL) {
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-        } else {
-            try? data.write(to: logURL)
+            let size = (try? handle.seekToEnd()) ?? 0
+            if size < UInt64(byteLimit) {
+                try? handle.write(contentsOf: data)
+                try? handle.close()
+                return
+            }
+            try? handle.close()
+            rotate()
         }
+        try? data.write(to: logURL)
+    }
+
+    /// Keeps the full log as the previous one instead of deleting it, so the
+    /// lines of a long session (a scroll capture logs every frame) survive.
+    private static func rotate() {
+        let manager = FileManager.default
+        try? manager.removeItem(at: previousLogURL)
+        try? manager.moveItem(at: logURL, to: previousLogURL)
     }
 }
 
