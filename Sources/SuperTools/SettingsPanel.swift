@@ -204,6 +204,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private let recordTextKeyButton = NSButton(title: "录制", target: nil, action: nil)
     private let menuBarSwitch = NSSwitch()
     private let pasteSwitch = NSSwitch()
+    private let keepMenusSwitch = NSSwitch()
     private let autoCheckSwitch = NSSwitch()
     private let autoDownloadSwitch = NSSwitch()
     private let persistenceSwitch = NSSwitch()
@@ -553,9 +554,14 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     }
 
     private func buildShortcutCards() -> [NSView] {
+        keepMenusSwitch.target = self
+        keepMenusSwitch.action = #selector(toggleKeepMenusOpen)
         let global = card(rows: [
             keyRow(label: "截图", footnote: nil, value: captureValueLabel,
                    button: recordCaptureButton, action: #selector(recordCaptureShortcut)),
+            row(label: "截图时保留打开的菜单",
+                footnote: "菜单、右键菜单等一按快捷键就会关闭。开启后先拦下截图快捷键，菜单留在画面里；需要辅助功能权限。不开也可用菜单栏里的「3 秒后截图」。",
+                control: keepMenusSwitch),
             keyRow(label: "剪贴板历史", footnote: nil, value: historyValueLabel,
                    button: recordHistoryButton, action: #selector(recordHistoryShortcut))
         ])
@@ -748,6 +754,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         // The switch reads as the positive form: on = icon shown.
         menuBarSwitch.state = settings.hideMenuBarIcon ? .off : .on
         pasteSwitch.state = settings.pasteOnSelect ? .on : .off
+        keepMenusSwitch.state = settings.keepMenusOpen ? .on : .off
         autoCheckSwitch.state = settings.autoCheckUpdates ? .on : .off
         autoDownloadSwitch.state = settings.autoDownloadUpdates ? .on : .off
         autoDownloadSwitch.isEnabled = settings.autoCheckUpdates
@@ -795,6 +802,13 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         var updated = settings
         updated.pasteOnSelect = (pasteSwitch.state == .on)
         applyUpdatedSettings(updated, message: updated.pasteOnSelect ? "选中历史后将直接粘贴" : "")
+    }
+
+    @objc private func toggleKeepMenusOpen() {
+        stopRecording()
+        var updated = settings
+        updated.keepMenusOpen = (keepMenusSwitch.state == .on)
+        applyUpdatedSettings(updated, message: updated.keepMenusOpen ? "截图时将保留打开的菜单" : "")
     }
 
     @objc private func togglePersistence() {
