@@ -35,6 +35,12 @@ public final class OverlayWindowController {
     private var colors: [NSColor] { Self.colors }
     private var widths: [CGFloat] { Self.widths }
     var selection = CGRect.null
+    /// Ordinary windows on screen when the frames were grabbed, front to back
+    /// (global AppKit points). A click without a drag selects one of them whole.
+    private var windowTargets: [CGRect] = []
+    /// The window a click would select right now: the one under the pointer
+    /// while nothing is selected. `.null` when there is none.
+    private(set) var hoverWindow = CGRect.null
     var tool: Tool = .selection
     /// The rectangle colour and line width carry over between captures and
     /// launches: re-picking them on every screenshot was the main complaint.
@@ -68,8 +74,10 @@ public final class OverlayWindowController {
         // selection or mosaic tool suggested they applied there too.
         let style = tool == .rectangle
             ? " · \(Self.colorNames[colorIndex]) · \(Int(widths[widthIndex])) pt" : ""
-        return selection.isNull ? "拖动框选 · Esc 取消" :
-            "\(Int(selection.width)) × \(Int(selection.height)) · \(toolName)\(style) · \(imageKey.displayString) 复制 · \(textKey.displayString) 取字 · L 长截图 · Esc 取消"
+        if selection.isNull {
+            return hoverWindow.isNull ? "拖动框选 · Esc 取消" : "单击选取窗口 · 拖动框选 · Esc 取消"
+        }
+        return "\(Int(selection.width)) × \(Int(selection.height)) · \(toolName)\(style) · \(imageKey.displayString) 复制 · \(textKey.displayString) 取字 · L 长截图 · Esc 取消"
     }
 
     public var onCapture: ((CGImage, Bool) -> Void)?
@@ -123,6 +131,8 @@ public final class OverlayWindowController {
         generation += 1
         let token = generation
         selection = .null
+        hoverWindow = .null
+        windowTargets = []
         annotations.removeAll()
         tool = .selection
         isPresented = true
@@ -133,6 +143,11 @@ public final class OverlayWindowController {
         captureTask = Task { [weak self] in
             guard let self else { return }
             do {
+                // Read the window list alongside the grab so click targets match
+                // the frozen frames. Our own panels are ordered out here, and
+                // sit above layer 0 anyway, so they never become targets.
+                let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                            kCGNullWindowID) as? [[String: Any]] ?? []
                 let images = try await grabber.capture()
                 try Task.checkCancellation()
                 guard token == generation else {
@@ -140,7 +155,11 @@ public final class OverlayWindowController {
                     return
                 }
                 frames = images
-                Diagnostics.log("overlay: captured \(images.count) frame(s)")
+                windowTargets = WindowTargets.targets(fromWindowList: windowList,
+                                                      primaryHeight: NSScreen.screens.first?.frame.height ?? 0,
+                                                      desktop: desktop)
+                hoverWindow = WindowTargets.window(at: NSEvent.mouseLocation, in: windowTargets) ?? .null
+                Diagnostics.log("overlay: captured \(images.count) frame(s), \(windowTargets.count) window target(s)")
                 for (panel, display) in zip(panels, images) {
                     guard let canvas = panel.contentView as? CanvasView else { continue }
                     canvas.displayFrame = display.frame
@@ -260,6 +279,8 @@ public final class OverlayWindowController {
             panel.backgroundColor = .clear
             panel.hasShadow = false
             panel.hidesOnDeactivate = false
+            // Pointer moves drive the window highlight before anything is selected.
+            panel.acceptsMouseMovedEvents = true
             panel.isReleasedWhenClosed = false
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             // `isFloatingPanel` forces the window back to .floating, so the level
@@ -280,6 +301,20 @@ public final class OverlayWindowController {
         for panel in panels { (panel.contentView as? CanvasView)?.refresh() }
     }
 
+    /// Tracks the window under the pointer while nothing is selected, so the
+    /// overlay can show which window a click would capture.
+    func hover(at point: CGPoint) {
+        let target: CGRect
+        if isPresented, !frames.isEmpty, gesture == nil, selection.isNull {
+            target = WindowTargets.window(at: point, in: windowTargets) ?? .null
+        } else {
+            target = .null
+        }
+        guard target != hoverWindow else { return }
+        hoverWindow = target
+        refresh()
+    }
+
     func begin(at point: CGPoint) {
         guard isPresented, !frames.isEmpty else { return }
         if tool != .selection, selection.contains(point), annotations.count < 200 {
@@ -295,6 +330,9 @@ public final class OverlayWindowController {
         } else {
             annotations.removeAll()
             selection = .null
+            // A press outside an existing selection may become a click on a
+            // window; light it up for the duration of the press.
+            hoverWindow = WindowTargets.window(at: point, in: windowTargets) ?? .null
             gesture = .create(point)
         }
         refresh()
@@ -304,6 +342,10 @@ public final class OverlayWindowController {
         guard let gesture else { return }
         switch gesture {
         case .create(let start):
+            // Pointer jitter inside the click tolerance is not a drag yet: keep
+            // the window highlight instead of flashing a few-pixel selection.
+            if selection.isNull, WindowTargets.isClick(from: start, to: point) { break }
+            hoverWindow = .null
             selection = SelectionGeometry.rectangle(from: start, to: point, within: desktop)
         case .move(let start, let original):
             // Marks stay attached to their original desktop pixels when selection changes.
@@ -320,14 +362,26 @@ public final class OverlayWindowController {
     }
 
     func end(at point: CGPoint) {
+        var clickStart: CGPoint?
+        if case .create(let start) = gesture { clickStart = start }
         drag(to: point)
         if let pendingAnnotation, pendingAnnotation.rect.width >= 1, pendingAnnotation.rect.height >= 1 {
             annotations.append(pendingAnnotation)
         }
         pendingAnnotation = nil
         gesture = nil
+        // A press and release with no drag selects the whole window under it,
+        // like the system's window capture. The selection then behaves exactly
+        // like a dragged one: annotate, copy, OCR or scroll capture.
+        if let clickStart, selection.isNull,
+           let window = WindowTargets.window(at: clickStart, in: windowTargets) {
+            selection = window
+            Diagnostics.log("overlay: click selected window \(window)")
+        }
         if selection.width < 1 || selection.height < 1 { selection = .null }
+        hoverWindow = .null
         refresh()
+        if selection.isNull { hover(at: point) }
     }
 
     func nudge(dx: CGFloat, dy: CGFloat, fast: Bool) {
@@ -411,6 +465,8 @@ public final class OverlayWindowController {
         pendingAnnotation = nil
         gesture = nil
         selection = .null
+        hoverWindow = .null
+        windowTargets = []
         // Back to a menu bar app once the capture finishes so no Dock icon or
         // app-switcher entry lingers after the overlay closes.
         if NSApp.activationPolicy() != .accessory {

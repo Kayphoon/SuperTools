@@ -29,6 +29,9 @@ final class CanvasView: NSView {
     private let annotationLayer = CALayer()
     private let outlineLayer = CAShapeLayer()
     private let handleLayer = CAShapeLayer()
+    /// Outline of the window a click would capture, shown while nothing is selected.
+    private let hoverLayer = CAShapeLayer()
+    private var hoverTracking: NSTrackingArea?
     /// Pixelated previews keyed by annotation rect: committed mosaics are not
     /// recomputed on every drag event, only the one being drawn.
     private var mosaicCache: [RectKey: CGImage] = [:]
@@ -133,7 +136,7 @@ final class CanvasView: NSView {
         ])
         addSubview(instructionSurface)
 
-        setAccessibilityLabel("截图选区。拖动框选，箭头键微调，R 矩形，M 马赛克，回车复制图片，空格识别文字，Escape 取消。")
+        setAccessibilityLabel("截图选区。拖动框选，或单击选取整个窗口，箭头键微调，R 矩形，M 马赛克，回车复制图片，空格识别文字，Escape 取消。")
     }
 
     required init?(coder: NSCoder) { nil }
@@ -158,7 +161,7 @@ final class CanvasView: NSView {
         layer?.contentsScale = scale
         toolbarSurface.layer?.contentsScale = scale
         instructionSurface.layer?.contentsScale = scale
-        for shape in [stage.layer, imageLayer, dimLayer, annotationLayer, outlineLayer, handleLayer] {
+        for shape in [stage.layer, imageLayer, dimLayer, annotationLayer, outlineLayer, handleLayer, hoverLayer] {
             shape?.contentsScale = scale
         }
         annotationLayer.sublayers?.forEach { $0.contentsScale = scale }
@@ -186,7 +189,11 @@ final class CanvasView: NSView {
         handleLayer.fillColor = NSColor.white.cgColor
         handleLayer.strokeColor = NSColor.black.cgColor
         handleLayer.lineWidth = 1
-        for sublayer in [imageLayer, dimLayer, annotationLayer, outlineLayer, handleLayer] as [CALayer] {
+        hoverLayer.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.08).cgColor
+        hoverLayer.strokeColor = NSColor.controlAccentColor.cgColor
+        hoverLayer.lineWidth = 2
+        hoverLayer.isHidden = true
+        for sublayer in [imageLayer, dimLayer, annotationLayer, outlineLayer, handleLayer, hoverLayer] as [CALayer] {
             sublayer.actions = Self.noAnimations
             root.addSublayer(sublayer)
         }
@@ -196,7 +203,7 @@ final class CanvasView: NSView {
     private static let noAnimations: [String: CAAction] = [
         "position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "path": NSNull(),
         "contents": NSNull(), "hidden": NSNull(), "sublayers": NSNull(),
-        "strokeColor": NSNull(), "lineWidth": NSNull(), "backgroundColor": NSNull()
+        "strokeColor": NSNull(), "lineWidth": NSNull(), "backgroundColor": NSNull(), "fillColor": NSNull()
     ]
 
     override func layout() {
@@ -205,6 +212,19 @@ final class CanvasView: NSView {
     }
 
     override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+
+    /// Pointer moves reach the canvas even though the panel never activates
+    /// the app; they drive the click-to-capture window highlight.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverTracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) { coordinator?.hover(at: global(event)) }
 
     func refresh() {
         updateLayers()
@@ -289,13 +309,22 @@ final class CanvasView: NSView {
         dimLayer.frame = bounds
         outlineLayer.frame = bounds
         handleLayer.frame = bounds
+        hoverLayer.frame = bounds
 
         let selected = coordinator.map { local($0.selection) } ?? .null
+        // Before anything is selected, the window under the pointer is lit up
+        // the way a selection would be, so a click's result is visible first.
+        let hovered = selected.isNull ? (coordinator.map { local($0.hoverWindow) } ?? .null) : .null
         let mask = CGMutablePath()
         mask.addRect(bounds)
         if !selected.isNull { mask.addRect(selected) }
+        if !hovered.isNull { mask.addRect(hovered) }
         dimLayer.path = mask
         dimLayer.isHidden = coordinator == nil
+        hoverLayer.isHidden = hovered.isNull
+        if !hovered.isNull {
+            hoverLayer.path = CGPath(rect: hovered.insetBy(dx: 1, dy: 1), transform: nil)
+        }
 
         guard let coordinator, !selected.isNull else {
             annotationLayer.isHidden = true
