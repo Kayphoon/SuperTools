@@ -22,9 +22,28 @@ public struct GrayFrame: Equatable {
 ///
 /// The user scrolls the target window by hand; the session photographs the
 /// region several times per second and asks here how far the content moved
-/// between two photographs. Matching samples a horizontal band in the middle
-/// of the frame (away from sticky headers/footers at the edges) and searches
-/// every integer shift for the lowest mean absolute difference.
+/// between two photographs.
+///
+/// Real pages are not a uniform scrolling strip, so matching works in three
+/// steps:
+/// 1. **Fixed bars.** Rows at the top and bottom that are pixel-identical at
+///    the same position in both frames (a sticky header, toolbar or footer)
+///    did not scroll; they are left out of matching entirely. Before this,
+///    a sticky header landed inside the compared rows on any scroll larger
+///    than about a quarter of the region, every such frame failed to match,
+///    and the session stopped growing for good.
+/// 2. **Textured rows only.** Sample rows are taken from the whole scrolling
+///    body, but only rows that actually carry detail. Blank rows match every
+///    shift equally; a fixed band in the middle of the frame that happened to
+///    fall on whitespace used to "match" a wrong offset with a perfect score
+///    and silently drop or repeat a slice of the page.
+/// 3. **Robust, unique minimum.** Each shift is scored by the mean absolute
+///    difference of its best three quarters of sample rows (so a few rows
+///    under a translucent bar or an animation cannot sink the true shift),
+///    and the winner must beat every shift that is not its immediate
+///    neighbour by a clear margin. Immediate neighbours are excluded from
+///    that comparison because live scrolling routinely leaves content between
+///    two pixel rows, where the shifts on either side match almost equally.
 public enum ScrollStitcher {
     /// Full outcome of an offset search: the accepted shift (nil when no
     /// alignment is reliable) plus the winning and runner-up scores, so a
@@ -33,6 +52,24 @@ public enum ScrollStitcher {
         public let dy: Int?
         public let bestScore: Double
         public let runnerUpScore: Double
+        /// Rows at the top of both frames that did not move (sticky header).
+        public let fixedTop: Int
+        /// Rows at the bottom of both frames that did not move (sticky footer).
+        public let fixedBottom: Int
+        /// Leading rows of `current` that must not be painted over content
+        /// already captured: the fixed header, or rows at the top that do not
+        /// agree with `previous` at the found shift (a translucent bar).
+        public let paintTop: Int
+
+        public init(dy: Int?, bestScore: Double, runnerUpScore: Double,
+                    fixedTop: Int = 0, fixedBottom: Int = 0, paintTop: Int = 0) {
+            self.dy = dy
+            self.bestScore = bestScore
+            self.runnerUpScore = runnerUpScore
+            self.fixedTop = fixedTop
+            self.fixedBottom = fixedBottom
+            self.paintTop = paintTop
+        }
     }
 
     /// How far the content moved from `previous` to `current`, in pixels.
@@ -46,89 +83,188 @@ public enum ScrollStitcher {
         match(previous: previous, current: current).dy
     }
 
+    /// A row's mean difference at or below this counts as "unchanged".
+    static let fixedRowTolerance = 1.0
+    /// A sample row needs at least this much contrast to be used for matching.
+    static let texturedRowRange = 24
+    /// Per-row mean difference above which a top row counts as an overlay.
+    static let overlayRowTolerance = 6.0
+
     public static func match(previous: GrayFrame, current: GrayFrame) -> Match {
         let rejected = Match(dy: nil, bestScore: .infinity, runnerUpScore: .infinity)
         guard previous.width == current.width, previous.height == current.height else { return rejected }
         let width = previous.width, height = previous.height
         guard width >= 8, height >= 40 else { return rejected }
 
-        // Sample a fixed grid so cost stays bounded on Retina-sized regions:
-        // up to 36 rows from the middle band and up to 120 columns.
-        let bandTop = height / 4
-        let bandBottom = (3 * height) / 4
-        let rowCount = min(36, bandBottom - bandTop)
         let colCount = min(120, width)
-        guard rowCount >= 8, colCount >= 8 else { return rejected }
-        var rows: [Int] = []
-        rows.reserveCapacity(rowCount)
-        for index in 0..<rowCount {
-            rows.append(bandTop + index * (bandBottom - bandTop) / rowCount)
-        }
         var cols: [Int] = []
         cols.reserveCapacity(colCount)
         for index in 0..<colCount {
             cols.append(index * width / colCount)
         }
+        let prev = previous.pixels, cur = current.pixels
 
-        func meanDifference(_ dy: Int) -> Double {
+        // Mean difference between row `a` of previous and row `b` of current
+        // over the sampled columns.
+        func rowDifference(_ a: Int, _ b: Int) -> Double {
+            let baseA = a * width, baseB = b * width
             var sum = 0
-            var count = 0
+            for col in cols {
+                sum += abs(Int(prev[baseA + col]) - Int(cur[baseB + col]))
+            }
+            return Double(sum) / Double(colCount)
+        }
+
+        // 1. Fixed bars: rows identical at the same position in both frames.
+        let barCap = height / 3
+        var unchangedRows = 0
+        var fixedTop = 0
+        var fixedBottom = 0
+        var sameRow = [Bool](repeating: false, count: height)
+        for row in 0..<height where rowDifference(row, row) <= fixedRowTolerance {
+            sameRow[row] = true
+            unchangedRows += 1
+        }
+        if unchangedRows == height {
+            return Match(dy: 0, bestScore: 0, runnerUpScore: .infinity)
+        }
+        while fixedTop < barCap, sameRow[fixedTop] { fixedTop += 1 }
+        while fixedBottom < barCap, sameRow[height - 1 - fixedBottom] { fixedBottom += 1 }
+        let bodyTop = fixedTop, bodyBottom = height - fixedBottom
+        let bodyHeight = bodyBottom - bodyTop
+
+        func reject(_ best: Double = .infinity, _ second: Double = .infinity) -> Match {
+            Match(dy: nil, bestScore: best, runnerUpScore: second,
+                  fixedTop: fixedTop, fixedBottom: fixedBottom, paintTop: fixedTop)
+        }
+
+        // 2. Textured sample rows from the scrolling body of `previous`.
+        var textured: [Int] = []
+        for row in bodyTop..<bodyBottom {
+            let base = row * width
+            var low = 255, high = 0
+            for col in cols {
+                let value = Int(prev[base + col])
+                low = min(low, value)
+                high = max(high, value)
+            }
+            if high - low >= texturedRowRange { textured.append(row) }
+        }
+        guard textured.count >= 4 else { return reject() }
+        let sampleCount = min(96, textured.count)
+        var rows: [Int] = []
+        rows.reserveCapacity(sampleCount)
+        for index in 0..<sampleCount {
+            rows.append(textured[index * textured.count / sampleCount])
+        }
+
+        // 3. Score every shift that keeps a real overlap inside the body.
+        let minOverlap = max(24, bodyHeight / 5)
+        let maxShift = bodyHeight - minOverlap
+        guard maxShift >= 1 else { return reject() }
+        let minValid = min(rows.count, max(6, rows.count / 8))
+        var perRow = [Int](repeating: 0, count: rows.count)
+        var scores = [Double](repeating: .infinity, count: 2 * maxShift + 1)
+        for dy in -maxShift...maxShift {
+            var valid = 0
             for row in rows {
                 let currentRow = row - dy
-                guard currentRow >= 0, currentRow < height else { continue }
-                let previousBase = row * width
-                let currentBase = currentRow * width
+                guard currentRow >= bodyTop, currentRow < bodyBottom else { continue }
+                let baseA = row * width, baseB = currentRow * width
+                var sum = 0
                 for col in cols {
-                    sum += abs(Int(previous.pixels[previousBase + col]) - Int(current.pixels[currentBase + col]))
-                    count += 1
+                    sum += abs(Int(prev[baseA + col]) - Int(cur[baseB + col]))
+                }
+                perRow[valid] = sum
+                valid += 1
+            }
+            guard valid >= minValid else { continue }
+            // Mean of the best three quarters: a few rows under an overlay
+            // or an animation must not sink the true alignment.
+            let keep = max(minValid, (valid * 3 + 3) / 4)
+            var kept = Array(perRow[0..<valid])
+            kept.sort()
+            var total = 0
+            for index in 0..<min(keep, valid) { total += kept[index] }
+            scores[dy + maxShift] = Double(total) / Double(min(keep, valid) * colCount)
+        }
+        var bestIndex = 0
+        for index in scores.indices where scores[index] < scores[bestIndex] { bestIndex = index }
+        let best = scores[bestIndex]
+        guard best.isFinite else { return reject() }
+        let bestDy = bestIndex - maxShift
+        var second = Double.infinity
+        for index in scores.indices where abs(index - bestIndex) >= 2 {
+            second = min(second, scores[index])
+        }
+        // The winner must be near-exact and clearly better than any other
+        // alignment; uniform, repetitive or unrelated content fails here.
+        guard best <= 20, second - best >= max(3, best * 0.6) else { return reject(best, second) }
+
+        // Rows at the top of `current` that disagree with `previous` at the
+        // found shift sit on top of the content (a sticky or translucent bar)
+        // and must not be painted into the canvas. Only measurable when the
+        // content moved up, so those rows overlap `previous`.
+        var paintTop = fixedTop
+        if bestDy > 0 {
+            let cap = min(height / 3, height - bestDy)
+            var lastMismatch = 0
+            if cap > 0 {
+                for row in 0..<cap where rowDifference(row + bestDy, row) > overlayRowTolerance {
+                    lastMismatch = row + 1
                 }
             }
-            // A shift that pushes the sample band out of the frame is not a match.
-            guard count >= (rowCount * colCount) / 2 else { return .infinity }
-            return Double(sum) / Double(count)
+            paintTop = max(fixedTop, lastMismatch)
         }
+        return Match(dy: bestDy, bestScore: best, runnerUpScore: second,
+                     fixedTop: fixedTop, fixedBottom: fixedBottom, paintTop: paintTop)
+    }
 
-        // Keep at least a quarter of the frame overlapping so the band always
-        // has real content to compare.
-        let maxShift = height - height / 4
-        var bestDy = 0
-        var best = meanDifference(0)
-        var secondDy = 0
-        var second = Double.infinity
-        for dy in stride(from: -maxShift, through: maxShift, by: 1) where dy != 0 {
-            let score = meanDifference(dy)
-            if score < best {
-                second = best
-                secondDy = bestDy
-                best = score
-                bestDy = dy
-            } else if score < second {
-                second = score
-                secondDy = dy
+    /// Where one matched frame goes on the stitched canvas.
+    ///
+    /// All values are rows in placement space (0 = top of the first frame).
+    public struct Layout: Equatable {
+        /// Rows of the old canvas to keep, from its top (scrolling back up
+        /// trims what was captured below the current viewport).
+        public let keptCanvasHeight: Int
+        /// Top and height of the new canvas.
+        public let canvasTop: Int
+        public let canvasHeight: Int
+        /// Where the new frame's top row sits.
+        public let frameTop: Int
+        /// First row of the new frame that is painted; rows above it are
+        /// sticky/translucent bars covering content already on the canvas.
+        public let frameSourceTop: Int
+    }
+
+    /// Plans how the next frame is composited. Pure arithmetic, so the
+    /// session's CoreGraphics step stays trivial and this stays testable.
+    public static func layout(canvasTop: Int, canvasHeight: Int, lastFrameTop: Int,
+                              frameHeight: Int, dy: Int, paintTop: Int) -> Layout {
+        let frameTop = lastFrameTop + dy
+        var kept = canvasHeight
+        // Scrolling back up undoes overshoot: everything captured below the
+        // current viewport's bottom edge is trimmed off the canvas, so the
+        // user can back out of an unwanted tail instead of restarting.
+        if dy < 0 {
+            let currentBottom = frameTop + frameHeight
+            if currentBottom > canvasTop, currentBottom < canvasTop + canvasHeight {
+                kept = currentBottom - canvasTop
             }
         }
-        if bestDy == 0 {
-            return Match(dy: best <= 10 ? 0 : nil, bestScore: best, runnerUpScore: second)
+        let newTop = min(canvasTop, frameTop)
+        let newBottom = max(canvasTop + kept, frameTop + frameHeight)
+        // A frame at or above the canvas top brings its header along: that is
+        // where a header belongs. Anywhere lower, the frame's top bar would
+        // cover content captured earlier, so it is skipped — but never past
+        // the old canvas bottom, or a slice would be left empty.
+        var sourceTop = 0
+        if frameTop > canvasTop {
+            let covered = max(0, canvasTop + kept - frameTop)
+            sourceTop = min(max(0, paintTop), covered, frameHeight)
         }
-        // The winning alignment must be near-exact and clearly better than the
-        // runner-up; uniform or unrelated content fails both checks.
-        guard best <= 10 else {
-            return Match(dy: nil, bestScore: best, runnerUpScore: second)
-        }
-        if best <= 3 || best + 2 <= second {
-            return Match(dy: bestDy, bestScore: best, runnerUpScore: second)
-        }
-        // Sub-pixel straddle: live scrolling routinely leaves the content
-        // between two pixel rows (a half-pixel rest position matches the
-        // shifts above and below it almost equally well). When the runner-up
-        // is the winner's immediate neighbour and is itself near-exact, the
-        // two are one alignment straddling a fractional offset, not two
-        // competing alignments — accept the winner; the ≤1 px placement
-        // error is invisible next to a missed slice.
-        if abs(secondDy - bestDy) == 1, second <= 10 {
-            return Match(dy: bestDy, bestScore: best, runnerUpScore: second)
-        }
-        return Match(dy: nil, bestScore: best, runnerUpScore: second)
+        return Layout(keptCanvasHeight: kept, canvasTop: newTop, canvasHeight: newBottom - newTop,
+                      frameTop: frameTop, frameSourceTop: sourceTop)
     }
 
     /// Mean absolute pixel difference over a sparse sample grid.

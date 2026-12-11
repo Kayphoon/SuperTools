@@ -65,7 +65,7 @@ private final class BorderView: NSView {
 /// Flow: the overlay hands over a confirmed selection, this controller hides
 /// the full-screen dim panels (so the user can scroll the real window with
 /// the wheel — the border panel ignores mouse events entirely), photographs
-/// the region five times a second, detects each scroll delta with
+/// the region ten times a second, detects each scroll delta with
 /// `ScrollStitcher`, and composites the color frames into one tall image.
 /// No new permission is involved: frames come from the same ScreenCaptureKit
 /// path as a normal capture, and finishing routes the image through the
@@ -112,7 +112,10 @@ final class ScrollCaptureController {
     func start() {
         Diagnostics.log("scroll: start selection=\(selection) display=\(displayFrame)")
         buildPanels()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+        // Ten photographs a second: the less the page moves between two of
+        // them, the more overlap there is to match, so a brisk scroll still
+        // stitches. `tickInFlight` drops ticks while a stitch is running.
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         tick()
@@ -303,7 +306,7 @@ final class ScrollCaptureController {
                 apply(outcome)
             } catch {
                 consecutiveFailures += 1
-                if consecutiveFailures > 12 {
+                if consecutiveFailures > 24 {   // about 2.4 s at ten ticks a second
                     Diagnostics.log("scroll: capture failed \(consecutiveFailures) times in a row, cancelling")
                     cancel()
                 }
@@ -319,6 +322,9 @@ final class ScrollCaptureController {
             // The page moved but no overlap matched — a slice may be missing.
             Diagnostics.log(message)
             borderView?.showWarning()
+            // Matching continues from the last stitched frame, so the way to
+            // recover is to bring that part of the page back into view.
+            statusLabel?.stringValue = "没接上 · 往回滚一点就能接着拼，点完成结束"
         case .updated(let next, let thumbnail, let message):
             state = next
             Diagnostics.log(message)
@@ -367,48 +373,55 @@ final class ScrollCaptureController {
         if stillness < 1.2 { return .unchanged }
         let match = ScrollStitcher.match(previous: lastGray, current: gray)
         guard let dy = match.dy else {
-            return .noMatch("scroll: no match stillness=\(fmt(stillness)) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) canvasHeight=\(state.canvasImage?.height ?? 0)")
+            return .noMatch("scroll: no match stillness=\(fmt(stillness)) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) fixedTop=\(match.fixedTop) fixedBottom=\(match.fixedBottom) canvasHeight=\(state.canvasImage?.height ?? 0)")
         }
         guard dy != 0 else { return .unchanged }
+        guard let canvasImage = state.canvasImage else { return .unchanged }
 
-        let newTop = state.lastFrameTop + dy
-        // Scrolling back up undoes overshoot: everything captured below the
-        // current viewport's bottom edge is trimmed off the canvas, so the
-        // user can back out of an unwanted tail instead of restarting.
-        // Scrolling down again afterwards simply re-appends.
-        if dy < 0, let canvasImage = state.canvasImage {
-            let currentBottom = newTop + frameHeight
-            let canvasBottom = state.canvasTop + canvasImage.height
-            if currentBottom > state.canvasTop, currentBottom < canvasBottom,
-               let trimmed = canvasImage.cropping(to: CGRect(x: 0, y: 0, width: frameWidth,
-                                                              height: currentBottom - state.canvasTop)) {
-                state.canvasImage = trimmed
-            }
+        let plan = ScrollStitcher.layout(canvasTop: state.canvasTop, canvasHeight: canvasImage.height,
+                                         lastFrameTop: state.lastFrameTop, frameHeight: frameHeight,
+                                         dy: dy, paintTop: match.paintTop)
+        guard plan.canvasHeight <= maxHeight, plan.canvasHeight * frameWidth <= maxPixelCount else {
+            return .full(state)
         }
-        let canvasTop = state.canvasTop
-        let newCanvasTop = min(canvasTop, newTop)
-        let newCanvasBottom = max(canvasTop + (state.canvasImage?.height ?? frameHeight), newTop + frameHeight)
-        let newHeight = newCanvasBottom - newCanvasTop
-        guard newHeight <= maxHeight, newHeight * frameWidth <= maxPixelCount,
-              let canvasImage = state.canvasImage,
-              let context = CGContext(data: nil, width: frameWidth, height: newHeight,
+        var kept = canvasImage
+        if plan.keptCanvasHeight < canvasImage.height {
+            // CGImage cropping uses top-left pixel coordinates.
+            guard let trimmed = canvasImage.cropping(to: CGRect(x: 0, y: 0, width: frameWidth,
+                                                                height: plan.keptCanvasHeight)) else {
+                return .unchanged
+            }
+            kept = trimmed
+        }
+        var source = frame
+        if plan.frameSourceTop > 0 {
+            guard let cropped = frame.cropping(to: CGRect(x: 0, y: plan.frameSourceTop, width: frameWidth,
+                                                          height: frameHeight - plan.frameSourceTop)) else {
+                return .unchanged
+            }
+            source = cropped
+        }
+        guard let context = CGContext(data: nil, width: frameWidth, height: plan.canvasHeight,
                                       bitsPerComponent: 8, bytesPerRow: 0,
                                       space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             return .full(state)
         }
         // CGContext origin is bottom-left; convert top-origin placements.
-        context.draw(canvasImage, in: CGRect(x: 0, y: newHeight - (canvasTop - newCanvasTop) - canvasImage.height,
-                                             width: frameWidth, height: canvasImage.height))
-        context.draw(frame, in: CGRect(x: 0, y: newHeight - (newTop - newCanvasTop) - frameHeight,
-                                       width: frameWidth, height: frameHeight))
+        let newHeight = plan.canvasHeight
+        let keptTop = state.canvasTop - plan.canvasTop
+        context.draw(kept, in: CGRect(x: 0, y: newHeight - keptTop - kept.height,
+                                      width: frameWidth, height: kept.height))
+        let sourceTop = plan.frameTop + plan.frameSourceTop - plan.canvasTop
+        context.draw(source, in: CGRect(x: 0, y: newHeight - sourceTop - source.height,
+                                        width: frameWidth, height: source.height))
         guard let merged = context.makeImage() else { return .unchanged }
         state.canvasImage = merged
-        state.canvasTop = newCanvasTop
-        state.lastFrameTop = newTop
+        state.canvasTop = plan.canvasTop
+        state.lastFrameTop = plan.frameTop
         state.lastGray = gray
         return .updated(state, thumbnail: thumbnail(from: merged),
-                        log: "scroll: stitched dy=\(dy) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) canvasHeight=\(merged.height)")
+                        log: "scroll: stitched dy=\(dy) best=\(fmt(match.bestScore)) second=\(fmt(match.runnerUpScore)) fixedTop=\(match.fixedTop) fixedBottom=\(match.fixedBottom) skipTop=\(plan.frameSourceTop) canvasHeight=\(merged.height)")
     }
 
     private nonisolated static func fmt(_ value: Double) -> String {

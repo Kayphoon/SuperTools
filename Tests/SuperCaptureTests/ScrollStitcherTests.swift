@@ -124,4 +124,112 @@ struct ScrollStitcherTests {
         let dy = ScrollStitcher.verticalOffset(previous: previous, current: blended(at60, at61))
         #expect(dy == 60 || dy == 61)
     }
+
+    /// Paints a sticky bar over the top `rows` rows: opaque (solid with a
+    /// title block) or translucent (dimmed, horizontally smeared copy of the
+    /// content underneath, like a frosted toolbar).
+    private func withTopBar(_ frame: GrayFrame, rows: Int, translucent: Bool) -> GrayFrame {
+        var pixels = frame.pixels
+        let width = frame.width
+        for row in 0..<rows {
+            let base = row * width
+            for col in 0..<width {
+                if translucent {
+                    var sum = 0
+                    for dx in -3...3 { sum += Int(frame.pixels[base + min(max(col + dx, 0), width - 1)]) }
+                    pixels[base + col] = UInt8(sum / 7 * 6 / 10 + 60)
+                } else {
+                    pixels[base + col] = (row > 8 && row < 20 && col > 10 && col < 90) ? 230 : 40
+                }
+            }
+        }
+        return GrayFrame(width: width, height: frame.height, pixels: pixels)
+    }
+
+    @Test func testStickyHeaderDoesNotBlockLargeScroll() {
+        let width = 160, frameHeight = 300
+        let page = textPage(width: width, height: 900)
+        let previous = withTopBar(frame(from: page, width: width, height: frameHeight, startRow: 100),
+                                  rows: 40, translucent: false)
+        let current = withTopBar(frame(from: page, width: width, height: frameHeight, startRow: 250),
+                                 rows: 40, translucent: false)
+        // A 150-row scroll pushed the old fixed middle band into the header
+        // of `current`, so this pair never matched and the session stalled.
+        let match = ScrollStitcher.match(previous: previous, current: current)
+        #expect(match.dy == 150)
+        #expect(match.fixedTop >= 40)
+        // The header must not be painted over content captured earlier.
+        #expect(match.paintTop >= 40)
+    }
+
+    @Test func testTranslucentHeaderIsNotPainted() {
+        let width = 160, frameHeight = 300
+        let page = textPage(width: width, height: 900)
+        let previous = withTopBar(frame(from: page, width: width, height: frameHeight, startRow: 100),
+                                  rows: 45, translucent: true)
+        let current = withTopBar(frame(from: page, width: width, height: frameHeight, startRow: 220),
+                                 rows: 45, translucent: true)
+        let match = ScrollStitcher.match(previous: previous, current: current)
+        #expect(match.dy == 120)
+        #expect(match.paintTop >= 45)
+        #expect(match.paintTop < 300 - 120)
+    }
+
+    @Test func testBlankMiddleDoesNotFakeAnOffset() {
+        let width = 160, frameHeight = 300
+        // Text, then a 200-row blank gap, then text again.
+        var page = textPage(width: width, height: 900)
+        for row in 300..<500 {
+            for col in 0..<width { page[row * width + col] = 250 }
+        }
+        let previous = frame(from: page, width: width, height: frameHeight, startRow: 230)
+        let current = frame(from: page, width: width, height: frameHeight, startRow: 300)
+        // The old middle band sat entirely on the blank gap in both frames,
+        // scored a perfect 0 at the wrong shift and dropped a slice silently.
+        let dy = ScrollStitcher.verticalOffset(previous: previous, current: current)
+        #expect(dy == 70)
+    }
+
+    @Test func testFullyBlankFramesNeverMatchAShift() {
+        let width = 160, frameHeight = 300
+        var top = [UInt8](repeating: 250, count: width * frameHeight)
+        var bottom = top
+        for col in 0..<width { top[col] = 0; bottom[(frameHeight - 1) * width + col] = 0 }
+        let dy = ScrollStitcher.verticalOffset(previous: GrayFrame(width: width, height: frameHeight, pixels: top),
+                                               current: GrayFrame(width: width, height: frameHeight, pixels: bottom))
+        #expect(dy == nil)
+    }
+
+    @Test func testLayoutSkipsHeaderWhenAppendingBelow() {
+        let plan = ScrollStitcher.layout(canvasTop: 0, canvasHeight: 300, lastFrameTop: 0,
+                                         frameHeight: 300, dy: 120, paintTop: 40)
+        #expect(plan == ScrollStitcher.Layout(keptCanvasHeight: 300, canvasTop: 0, canvasHeight: 420,
+                                              frameTop: 120, frameSourceTop: 40))
+    }
+
+    @Test func testLayoutNeverLeavesAGap() {
+        // A skipped top band larger than the overlap would leave rows empty;
+        // it is clamped to the part the old canvas already covers.
+        let plan = ScrollStitcher.layout(canvasTop: 0, canvasHeight: 300, lastFrameTop: 0,
+                                         frameHeight: 300, dy: 280, paintTop: 90)
+        #expect(plan.frameSourceTop == 20)
+        #expect(plan.canvasHeight == 580)
+    }
+
+    @Test func testLayoutScrollBackTrimsAndKeepsHeaderOff() {
+        // Canvas covers rows 0..<700, last frame at 400; scroll back up 150.
+        let plan = ScrollStitcher.layout(canvasTop: 0, canvasHeight: 700, lastFrameTop: 400,
+                                         frameHeight: 300, dy: -150, paintTop: 40)
+        #expect(plan == ScrollStitcher.Layout(keptCanvasHeight: 550, canvasTop: 0, canvasHeight: 550,
+                                              frameTop: 250, frameSourceTop: 40))
+    }
+
+    @Test func testLayoutAboveCanvasPaintsWholeFrame() {
+        let plan = ScrollStitcher.layout(canvasTop: 0, canvasHeight: 300, lastFrameTop: 0,
+                                         frameHeight: 300, dy: -100, paintTop: 40)
+        // The viewport's bottom is now at row 200, so the tail below it is
+        // trimmed as for any scroll back; the frame extends the canvas upward.
+        #expect(plan == ScrollStitcher.Layout(keptCanvasHeight: 200, canvasTop: -100, canvasHeight: 300,
+                                              frameTop: -100, frameSourceTop: 0))
+    }
 }
