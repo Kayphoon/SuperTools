@@ -318,6 +318,86 @@ struct ScrollStitcherTests {
         }
     }
 
+    /// Group-chat page: every message starts with its sender's avatar and
+    /// name row, identical for every message from that sender (runs of three
+    /// and two), followed by a bubble of one to three lines of distinct text.
+    private func groupChatPage(width: Int, height: Int) -> [UInt8] {
+        var pixels = [UInt8](repeating: 245, count: width * height)
+        var y = 0
+        var index = 0
+        while y < height {
+            let sender = index % 5 < 3 ? 0 : 1
+            let lines = 1 + (index * 5) % 3
+            let bubble = 20 * lines + 12
+            let (rowFactor, colFactor) = sender == 0 ? (7, 3) : (11, 5)
+            for row in stride(from: y, to: min(y + 36, height), by: 1) {
+                for col in 8..<32 {
+                    pixels[row * width + col] = UInt8(((row - y) * rowFactor + col * colFactor) % 200 + 30)
+                }
+            }
+            for row in stride(from: y + 2, to: min(y + 12, height), by: 1) {
+                for col in 44..<100 where (col * 13 + (row - y) * (3 + sender * 4)) % 5 == 0 {
+                    pixels[row * width + col] = 60
+                }
+            }
+            var state = UInt32(truncatingIfNeeded: index + 1) &* 2_654_435_761 &+ 2_246_822_519
+            func next() -> Int {
+                state = state &* 1_664_525 &+ 1_013_904_223
+                return Int(state >> 24)
+            }
+            let right = width - 20 - (index * 37) % 60
+            for row in stride(from: y + 18, to: min(y + 18 + bubble, height), by: 1) {
+                let line = row - y - 24
+                let textRow = line >= 0 && line % 20 < 10 && line / 20 < lines
+                for col in 44..<right {
+                    var value = 236
+                    if textRow, col > 50, col < right - 6, next() % 3 == 0 { value = 40 + next() % 120 }
+                    pixels[row * width + col] = UInt8(value)
+                }
+            }
+            y += 18 + bubble + 16
+            index += 1
+        }
+        return pixels
+    }
+
+    @Test func testFastScrollInAGroupChatNeverJoinsTheWrongMessage() {
+        // After a scroll faster than the overlap, a thin band of one sender's
+        // avatar and name rows lined up with another of their messages and
+        // was accepted, stitching a stretch of the chat in twice.
+        let width = 240, frameHeight = 300
+        let page = groupChatPage(width: width, height: 1600)
+        var matched = 0
+        for start in stride(from: 0, to: 1300, by: 130) {
+            for next in stride(from: 0, to: 1300, by: 110) {
+                let previous = frame(from: page, width: width, height: frameHeight, startRow: start)
+                let current = frame(from: page, width: width, height: frameHeight, startRow: next)
+                guard let dy = ScrollStitcher.verticalOffset(previous: previous, current: current) else { continue }
+                #expect(dy == next - start, "start \(start) next \(next) matched \(dy)")
+                if dy == next - start { matched += 1 }
+            }
+        }
+        // Real overlaps still match.
+        #expect(matched >= 30)
+    }
+
+    @Test func testBandThatRepeatsInsideTheFrameIsAmbiguous() {
+        // Rows 10, 20 and 30 of a frame whose content repeats every 10 rows.
+        var pixels = [UInt8](repeating: 0, count: 64 * 60)
+        for row in 0..<60 {
+            for col in 0..<64 { pixels[row * 64 + col] = UInt8((row % 10) * 20 + col % 3) }
+        }
+        let cols = Array(stride(from: 0, to: 64, by: 2))
+        #expect(ScrollStitcher.bandRepeats(pixels, width: 64, rows: [10, 13, 20, 26, 30], cols: cols,
+                                           bodyTop: 0, bodyBottom: 60, limit: 0.5))
+        var unique = pixels
+        for row in 0..<60 {
+            for col in 0..<64 { unique[row * 64 + col] = UInt8((row * 37 + col * 11) % 251) }
+        }
+        #expect(!ScrollStitcher.bandRepeats(unique, width: 64, rows: [10, 13, 20, 26, 30], cols: cols,
+                                            bodyTop: 0, bodyBottom: 60, limit: 0.5))
+    }
+
     @Test func testIdenticalRepeatsAreRejectedNotGuessed() {
         let width = 240, frameHeight = 300
         let page = chatPage(width: width, height: 1200, identicalText: true)
