@@ -34,6 +34,39 @@ struct WindowTargetsTests {
                 [CGRect(x: 100, y: 500, width: 400, height: 300)])
     }
 
+    @Test func testOpenMenusAndHelpTagsAreTargetsInFrontOfTheirWindow() {
+        let desktop = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let popUp = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let help = Int(CGWindowLevelForKey(.helpWindow))
+        // Front to back, as the window server lists them: a menu bar menu
+        // dropped from the top edge, a help tag, the menu bar strip, then the
+        // app window the menu belongs to.
+        let list = [
+            info(CGRect(x: 120, y: 24, width: 240, height: 320), layer: popUp),
+            info(CGRect(x: 500, y: 400, width: 160, height: 22), layer: help),
+            info(CGRect(x: 0, y: 0, width: 1440, height: 24), layer: Int(CGWindowLevelForKey(.mainMenuWindow))),
+            info(CGRect(x: 100, y: 100, width: 800, height: 600))
+        ]
+        let targets = WindowTargets.targets(fromWindowList: list, primaryHeight: 900, desktop: desktop)
+        let menu = CGRect(x: 120, y: 556, width: 240, height: 320)
+        let tag = CGRect(x: 500, y: 478, width: 160, height: 22)
+        let window = CGRect(x: 100, y: 200, width: 800, height: 600)
+        #expect(targets == [menu, tag, window])
+        // A click on the frozen menu takes the menu; beside it, the window.
+        #expect(WindowTargets.window(at: CGPoint(x: 200, y: 700), in: targets) == menu)
+        #expect(WindowTargets.window(at: CGPoint(x: 600, y: 300), in: targets) == window)
+    }
+
+    @Test func testFloatingAndOverlayLayersAreNotTargets() {
+        let desktop = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let list = [
+            info(CGRect(x: 0, y: 0, width: 1440, height: 900), layer: Int(CGWindowLevelForKey(.overlayWindow))),
+            info(CGRect(x: 0, y: 900 - 70, width: 1440, height: 70), layer: Int(CGWindowLevelForKey(.dockWindow))),
+            info(CGRect(x: 1300, y: 0, width: 30, height: 24), layer: Int(CGWindowLevelForKey(.statusWindow)))
+        ]
+        #expect(WindowTargets.targets(fromWindowList: list, primaryHeight: 900, desktop: desktop).isEmpty)
+    }
+
     @Test func testTargetsAreClippedToTheDesktop() {
         let desktop = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let list = [info(CGRect(x: 1300, y: -50, width: 400, height: 300))]

@@ -29,6 +29,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     private var settingsPanel: SettingsPanel?
     private var updater: Updater?
     private let keys = GlobalHotKeys()
+    private let menuKeyTap = MenuKeyTap()
+    /// When the last capture was started, so the event tap and the Carbon hot
+    /// key reporting the same key press start one capture, not two.
+    private var lastCaptureTrigger: Date?
+    private var delayedCaptureWork: DispatchWorkItem?
     private let ocr = OCRService()
     private let notice = CopyNotice()
     private var ocrTask: Task<Void, Never>?
@@ -136,12 +141,16 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             settingsPanel.storageProvider = { [weak store] in store?.storageUsage() }
             installMenu()
             observeShowMenuBarRequest()
-            keys.capture = { [weak self] in self?.capture() }
+            keys.capture = { [weak self] in self?.triggerCapture() }
+            menuKeyTap.onCapture = { [weak self] in self?.triggerCapture() }
             keys.history = { [weak self] in self?.showHistory() }
             let hosted = CommandLine.arguments.contains("--hosted")
             if !hosted {
                 do {
                     try keys.start(capture: settings.captureShortcut, history: settings.historyShortcut)
+                    // No permission prompt here: the tap only installs when the
+                    // user enabled it and Accessibility is already granted.
+                    menuKeyTap.update(enabled: settings.keepMenusOpen, shortcut: settings.captureShortcut)
                 } catch {
                     fputs("SuperTools: \(error.localizedDescription)\n", stderr)
                     announce(error.localizedDescription)
@@ -182,6 +191,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     private func applySettings(_ configuration: NativeSettings) throws {
         guard let store else { throw NativeSettingsError.unavailable }
         try configuration.validate()
+        let menuTapTurnedOn = configuration.keepMenusOpen && !settings.keepMenusOpen
         try keys.configure(capture: configuration.captureShortcut, history: configuration.historyShortcut) {
             try store.setLimit(configuration.clipboardHistoryLimit)
             try store.setImagePersistenceEnabled(configuration.imagePersistenceEnabled)
@@ -191,10 +201,17 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         overlay?.imageKey = settings.imageKey
         overlay?.textKey = settings.textKey
         history?.pasteOnSelect = settings.pasteOnSelect
+        if !isHosted {
+            menuKeyTap.update(enabled: settings.keepMenusOpen, shortcut: settings.captureShortcut)
+        }
         try settingsStore?.save(settings)
         // Turning auto-paste on is the moment to ask: the user just expressed intent,
         // and the prompt is what puts the app into the Accessibility list at all.
         if settings.pasteOnSelect, !PasteSynthesizer.isTrusted {
+            PasteSynthesizer.requestPermission()
+            PasteSynthesizer.openAccessibilitySettings()
+        } else if menuTapTurnedOn, !PasteSynthesizer.isTrusted {
+            // Same moment for the menu tap: the user just turned it on.
             PasteSynthesizer.requestPermission()
             PasteSynthesizer.openAccessibilitySettings()
         }
@@ -320,6 +337,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         let capture = action("截图", #selector(capture))
         menu.addItem(capture)
         captureItem = capture
+        menu.addItem(action("3 秒后截图（可先打开菜单）", #selector(delayedCapture)))
         let history = action("剪贴板历史", #selector(showHistory))
         menu.addItem(history)
         historyItem = history
@@ -418,8 +436,41 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         showSettings()
     }
 
+    /// Hot key and event tap entry point. Both can report the same key press
+    /// (the tap catches it, and the Carbon hot key may still arrive once the
+    /// key is released), so a second trigger within the window is dropped.
+    private func triggerCapture() {
+        let now = Date()
+        if let last = lastCaptureTrigger, now.timeIntervalSince(last) < Self.duplicateTriggerWindow {
+            Diagnostics.log("capture: duplicate trigger ignored")
+            return
+        }
+        lastCaptureTrigger = now
+        capture()
+    }
+
+    static let duplicateTriggerWindow: TimeInterval = 0.5
+
+    /// Self-timer capture: the way to get a menu into the picture without the
+    /// Accessibility permission. The user starts the timer, opens the menu, and
+    /// the grab happens with no key press that could close it.
+    @objc private func delayedCapture() {
+        delayedCaptureWork?.cancel()
+        announce("3 秒后截图，现在可以打开要截的菜单")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            delayedCaptureWork = nil
+            lastCaptureTrigger = Date()
+            capture()
+        }
+        delayedCaptureWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
     @objc private func capture() {
         Diagnostics.log("menu: capture")
+        delayedCaptureWork?.cancel()
+        delayedCaptureWork = nil
         notice.close()
         history?.window?.orderOut(nil)
         settingsPanel?.window?.orderOut(nil)
@@ -658,6 +709,8 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         overlay?.stop()
         monitor?.stop()
         keys.stop()
+        menuKeyTap.update(enabled: false, shortcut: settings.captureShortcut)
+        delayedCaptureWork?.cancel()
         updater?.stop()
         history?.close()
         settingsPanel?.close()

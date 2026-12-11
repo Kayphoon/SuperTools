@@ -107,6 +107,10 @@ struct NativeSettings: Codable, Equatable {
     /// Paste the selected history entry straight into the app the panel was opened
     /// from. Needs Accessibility; off by default so a fresh install asks nothing.
     var pasteOnSelect = false
+    /// Catch the capture shortcut with an event tap so an open menu (menu bar,
+    /// status item, context menu) stays on screen for the grab. Needs
+    /// Accessibility; off by default so a fresh install asks nothing.
+    var keepMenusOpen = false
     /// Keep every hotkey working but stop drawing the status item. A menu bar app
     /// with no icon needs an escape hatch, so launching the app again asks the
     /// running instance to show the icon and the preferences window.
@@ -129,7 +133,7 @@ struct NativeSettings: Codable, Equatable {
     // still loads instead of throwing away the user's hotkeys.
     private enum CodingKeys: String, CodingKey {
         case captureShortcut, historyShortcut, imagePersistenceEnabled, clipboardHistoryLimit,
-             imageKey, textKey, pasteOnSelect, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates
+             imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates
     }
 
     init() {}
@@ -141,6 +145,7 @@ struct NativeSettings: Codable, Equatable {
          imageKey: ActionKey = .imageDefault,
          textKey: ActionKey = .textDefault,
          pasteOnSelect: Bool = false,
+         keepMenusOpen: Bool = false,
          hideMenuBarIcon: Bool = false,
          autoCheckUpdates: Bool = true,
          autoDownloadUpdates: Bool = true) {
@@ -151,6 +156,7 @@ struct NativeSettings: Codable, Equatable {
         self.imageKey = imageKey
         self.textKey = textKey
         self.pasteOnSelect = pasteOnSelect
+        self.keepMenusOpen = keepMenusOpen
         self.hideMenuBarIcon = hideMenuBarIcon
         self.autoCheckUpdates = autoCheckUpdates
         self.autoDownloadUpdates = autoDownloadUpdates
@@ -166,6 +172,7 @@ struct NativeSettings: Codable, Equatable {
         imageKey = try container.decodeIfPresent(ActionKey.self, forKey: .imageKey) ?? .imageDefault
         textKey = try container.decodeIfPresent(ActionKey.self, forKey: .textKey) ?? .textDefault
         pasteOnSelect = try container.decodeIfPresent(Bool.self, forKey: .pasteOnSelect) ?? false
+        keepMenusOpen = try container.decodeIfPresent(Bool.self, forKey: .keepMenusOpen) ?? false
         hideMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? false
         autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         autoDownloadUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? true

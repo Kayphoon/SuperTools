@@ -16,6 +16,16 @@ public enum WindowTargets {
     /// offered as click targets.
     public static let minimumSide: CGFloat = 20
 
+    /// Window-server layers whose windows a click can select: ordinary app
+    /// windows, pop-up menus (menu bar menus, status item menus, context
+    /// menus, pop-up buttons) and help tags. The menu bar strip, the Dock,
+    /// status items and this app's own capture panels sit on other layers.
+    public static let selectableLayers: Set<Int> = [
+        Int(CGWindowLevelForKey(.normalWindow)),
+        Int(CGWindowLevelForKey(.popUpMenuWindow)),
+        Int(CGWindowLevelForKey(.helpWindow))
+    ]
+
     /// Converts `CGWindowListCopyWindowInfo` entries into global AppKit
     /// rectangles (bottom-left origin), clipped to `desktop`.
     ///
@@ -27,9 +37,12 @@ public enum WindowTargets {
     public static func targets(fromWindowList list: [[String: Any]], primaryHeight: CGFloat,
                                desktop: CGRect) -> [CGRect] {
         list.compactMap { info in
-            // Layer 0 holds ordinary app windows. The menu bar, Dock, status
-            // items and this app's own capture panels all sit on higher layers.
-            guard (info[kCGWindowLayer as String] as? Int) == 0 else { return nil }
+            // Menus and help tags are front-most in the list, so a click on an
+            // open menu frozen into the frames picks the menu, not the window
+            // behind it.
+            guard let layer = info[kCGWindowLayer as String] as? Int, selectableLayers.contains(layer) else {
+                return nil
+            }
             if let alpha = info[kCGWindowAlpha as String] as? Double, alpha <= 0 { return nil }
             guard let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: dictionary as CFDictionary) else { return nil }

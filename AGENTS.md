@@ -27,6 +27,7 @@
    - 应用启动时**严禁**主动触发屏幕录制、辅助功能（Accessibility）或输入监控（Input Monitoring）权限弹窗。
    - 仅当用户主动触发截图（快捷键或菜单项）时，由 `ScreenGrabber` 调用 `CGPreflightScreenCaptureAccess()` / `CGRequestScreenCaptureAccess()` 检查并申请屏幕录制权限。
    - 全局快捷键固定使用 Carbon `RegisterEventHotKey`（签名 `0x53544F4C` `'STOL'`），不依赖辅助功能权限。
+   - 唯一例外是可选的「截图时保留打开的菜单」（`NativeSettings.keepMenusOpen`，默认关闭，实现在 `MenuKeyTap`）：菜单被追踪时系统会扣住 Carbon 热键、把按键交给菜单使其关闭，因此开启后另装一个会话级主动 `CGEventTap`，只吞下截图快捷键的按下与抬起并触发截图，其余按键原样放行。它只在用户开启开关且辅助功能权限**已授予**时安装，启动时不弹权限框（仅在用户把开关从关拨到开时请求一次），Carbon 热键始终保留为主路径。不授权时可用菜单栏「3 秒后截图」截取菜单。
 
 2. **截图合成与不可逆打码顺序**：
    - 多显示器选区按参与相交显示器的**最高 backing scale factor** 创建目标位图上下文，防止 Retina 与非 Retina 跨屏截图模糊。
