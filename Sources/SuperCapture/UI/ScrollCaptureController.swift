@@ -336,7 +336,7 @@ final class ScrollCaptureController {
         }
     }
 
-    fileprivate struct StitchState: @unchecked Sendable {
+    struct StitchState: @unchecked Sendable {
         var canvasImage: CGImage?
         var canvasTop = 0        // placement-space top of the current canvas
         var lastFrameTop = 0     // placement-space top of the last matched frame
@@ -347,7 +347,7 @@ final class ScrollCaptureController {
         var stitchedFrames = 0    // frames matched onto the first one
     }
 
-    fileprivate enum StitchOutcome: @unchecked Sendable {
+    enum StitchOutcome: @unchecked Sendable {
         case unchanged
         case noMatch(String)
         case updated(StitchState, thumbnail: CGImage?, log: String)
@@ -357,7 +357,7 @@ final class ScrollCaptureController {
 
     /// Pure step: previous state plus one region frame in, next state out.
     /// Touches nothing but its arguments, so it runs off the main actor.
-    private nonisolated static func stitch(_ previous: StitchState, frame: CGImage) -> StitchOutcome {
+    nonisolated static func stitch(_ previous: StitchState, frame: CGImage) -> StitchOutcome {
         guard let gray = grayFrame(from: frame) else { return .unchanged }
         var state = previous
         guard let lastGray = state.lastGray else {
@@ -502,8 +502,8 @@ final class ScrollCaptureController {
                                           bitsPerComponent: 8, bytesPerRow: width,
                                           space: CGColorSpaceCreateDeviceGray(),
                                           bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
-            context.translateBy(x: 0, y: CGFloat(height))
-            context.scaleBy(x: 1, y: -1)
+            // Bitmap memory is already top-row first. Flipping here reverses
+            // the measured scroll direction relative to the color canvas.
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }

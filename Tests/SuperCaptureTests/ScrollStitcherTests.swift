@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import SuperCapture
@@ -359,6 +360,57 @@ struct ScrollStitcherTests {
             index += 1
         }
         return pixels
+    }
+
+    // Exercise the color-to-gray conversion and compositing together. Both
+    // longer sequences undo an overshoot before continuing in the same direction.
+    @Test(arguments: [
+        [0, 84], [84, 0],
+        [0, 84, 160, 112, 240, 300, 420],
+        [420, 300, 240, 288, 160, 84, 0]
+    ])
+    func testStitchedImagePreservesEveryRow(starts: [Int]) throws {
+        let width = 544, height = 720, frameHeight = 300
+        let chat = groupChatPage(width: width, height: height)
+        let context = try #require(CGContext(data: nil, width: width, height: height,
+                                             bitsPerComponent: 8, bytesPerRow: width * 4,
+                                             space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let pixels = try #require(context.data).assumingMemoryBound(to: UInt8.self)
+        for (index, value) in chat.enumerated() {
+            pixels[index * 4] = value
+            pixels[index * 4 + 1] = value
+            pixels[index * 4 + 2] = value
+            pixels[index * 4 + 3] = 255
+        }
+        // Tag even blank rows so a repeated strip cannot hide a missing one.
+        for row in 0..<height {
+            pixels[row * width * 4] = UInt8(truncatingIfNeeded: row)
+            pixels[row * width * 4 + 1] = UInt8(row >> 8)
+        }
+        let page = try #require(context.makeImage())
+        let original = try #require(page.dataProvider?.data) as Data
+        var state = ScrollCaptureController.StitchState()
+        for start in starts {
+            let frame = try #require(page.cropping(to: CGRect(x: 0, y: start, width: width, height: frameHeight)))
+            guard case .updated(let next, _, _) = ScrollCaptureController.stitch(state, frame: frame) else {
+                Issue.record("Failed to stitch frame at row \(start)")
+                return
+            }
+            state = next
+            guard start != starts[0] else { continue }
+
+            let result = try #require(state.canvasImage)
+            let actual = try #require(result.dataProvider?.data) as Data
+            let top = min(starts[0], start)
+            try #require(result.height == frameHeight + abs(start - starts[0]))
+            let mismatch = (0..<result.height).first { row in
+                let source = (top + row) * page.bytesPerRow
+                let output = row * result.bytesPerRow
+                return actual[output..<(output + width * 4)] != original[source..<(source + width * 4)]
+            }
+            #expect(mismatch == nil, "Incorrect image after scrolling to row \(start)")
+        }
     }
 
     @Test func testFastScrollInAGroupChatNeverJoinsTheWrongMessage() {
