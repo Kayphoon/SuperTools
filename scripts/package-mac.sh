@@ -47,6 +47,7 @@ cp "$BIN_PATH" "$MACOS_DIR/SuperTools"
 chmod 755 "$MACOS_DIR/SuperTools"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 cp "$ROOT_DIR/Resources/MenuBarIcon.png" "$RESOURCES_DIR/MenuBarIcon.png"
+cp "$ROOT_DIR/Resources/MenuBarIcon-Dark.png" "$RESOURCES_DIR/MenuBarIcon-Dark.png"
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

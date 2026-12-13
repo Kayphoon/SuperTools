@@ -21,6 +21,7 @@ enum SuperToolsApp {
 @MainActor
 final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
+    private var menuAppearanceObservation: NSKeyValueObservation?
     private var store: ClipboardStore?
     private var settingsStore: SettingsStore?
     private var monitor: PasteboardMonitor?
@@ -318,11 +319,13 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 菜单栏图标：优先使用打包进 Resources 的胖扳手模板图（自动适配深浅色），缺失时回退 SF Symbol。
-    private func menuBarImage() -> NSImage {
-        if let url = Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png"),
+    private static func menuBarImage(for appearance: NSAppearance) -> NSImage {
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let name = dark ? "MenuBarIcon-Dark" : "MenuBarIcon"
+        if let url = Bundle.main.url(forResource: name, withExtension: "png"),
            let image = NSImage(contentsOf: url) {
-            image.isTemplate = true
+            // Template tinting would turn the dark eyes and white face the same color.
+            image.isTemplate = false
             image.size = NSSize(width: 18, height: 18)
             image.accessibilityDescription = "SuperTools"
             return image
@@ -332,7 +335,12 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
 
     private func installMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = menuBarImage()
+        // The menu bar can differ from the app's appearance depending on the wallpaper.
+        menuAppearanceObservation = item.button?.observe(\.effectiveAppearance, options: [.initial, .new]) { button, _ in
+            MainActor.assumeIsolated {
+                button.image = Self.menuBarImage(for: button.effectiveAppearance)
+            }
+        }
         let menu = NSMenu()
         let capture = action("截图", #selector(capture))
         menu.addItem(capture)
