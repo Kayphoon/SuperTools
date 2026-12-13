@@ -547,14 +547,13 @@ struct ClipboardTests {
             let directory = temporaryDirectory()
             defer { cleanup(directory) }
             let store = try ClipboardStore(directory: directory)
-            store.recordText("Liquid Glass Row")
+            store.recordText("Warm Paper Row")
             let historyPanel = HistoryPanel(store: store)
             historyPanel.reload()
             let settingsPanel = SettingsPanel(settings: NativeSettings())
-            #expect(historyPanel.window?.contentView is GlassSurfaceView)
-            // The settings window deliberately left the glass family: it is a
-            // standard titled window on the Kami paper canvas, so it must not
-            // come back as a glass surface.
+            // Both persistent panels (History and Settings) now share the warm
+            // paper / charcoal palette and deliberately stay out of Liquid Glass.
+            #expect(!(historyPanel.window?.contentView is GlassSurfaceView))
             #expect(!(settingsPanel.window?.contentView is GlassSurfaceView))
             #expect(settingsPanel.window?.styleMask.contains(.titled) == true)
             #expect(historyPanel.window?.isOpaque == false)
@@ -563,10 +562,267 @@ struct ClipboardTests {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 #expect(button.bezelStyle == .glass)
-                let glassRoot = try #require(historyPanel.window?.contentView as? GlassSurfaceView)
-                #expect(glassRoot.subviews.first is NSGlassEffectView)
             }
             #endif
+        }
+    }
+
+    @Test func testDeleteEntryRemovesFromMemoryWithoutCreatingDirectoryWhenPersistenceIsOff() async throws {
+        try await MainActor.run {
+            let directory = temporaryDirectory()
+            defer { cleanup(directory) }
+            let store = try ClipboardStore(directory: directory)
+            let textID = try #require(store.recordText("first note"))
+            let imageID = try #require(try store.recordImage(image(1)))
+            let keepID = try #require(store.recordText("second note"))
+
+            try store.delete(imageID)
+            #expect(store.entries.map(\.id) == [keepID, textID])
+            #expect(!FileManager.default.fileExists(atPath: directory.path))
+
+            try store.delete(textID)
+            #expect(store.entries.map(\.id) == [keepID])
+            #expect(!FileManager.default.fileExists(atPath: directory.path))
+
+            #expect(throws: ClipboardError.missingEntry) {
+                try store.delete("nonexistent")
+            }
+        }
+    }
+
+    @Test func testDeleteEntryCleansDiskFileAndIndexWhenPersistenceIsOn() async throws {
+        try await MainActor.run {
+            let directory = temporaryDirectory()
+            defer { cleanup(directory) }
+            let store = try ClipboardStore(directory: directory)
+            try store.setImagePersistenceEnabled(true)
+
+            let imageA = try #require(try store.recordImage(image(10)))
+            let imageB = try #require(try store.recordImage(image(20)))
+            let textID = try #require(store.recordText("persisted text"))
+            store.attachOCR("OCR Alpha", to: imageA)
+
+            let urlA = try #require(store.entries.first(where: { $0.id == imageA })?.imageURL)
+            let urlB = try #require(store.entries.first(where: { $0.id == imageB })?.imageURL)
+            #expect(FileManager.default.fileExists(atPath: urlA.path))
+            #expect(FileManager.default.fileExists(atPath: urlB.path))
+
+            try store.delete(imageA)
+            #expect(!FileManager.default.fileExists(atPath: urlA.path))
+            #expect(FileManager.default.fileExists(atPath: urlB.path))
+            #expect(store.entries.map(\.id) == [textID, imageB])
+
+            let dirAttrs = try FileManager.default.attributesOfItem(atPath: directory.path)
+            let indexAttrs = try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("history.json").path)
+            #expect((dirAttrs[.posixPermissions] as? Int) == 0o700)
+            #expect((indexAttrs[.posixPermissions] as? Int) == 0o600)
+
+            let restored = try ClipboardStore(directory: directory)
+            #expect(restored.entries.map(\.id) == [textID, imageB])
+            #expect(restored.search("OCR Alpha").isEmpty)
+
+            // Deleting remaining entries leaves a clean, valid empty index.
+            try restored.delete(textID)
+            try restored.delete(imageB)
+            #expect(!FileManager.default.fileExists(atPath: urlB.path))
+            #expect(restored.entries.isEmpty)
+            let reloadedEmpty = try ClipboardStore(directory: directory)
+            #expect(reloadedEmpty.imagePersistenceEnabled)
+            #expect(reloadedEmpty.entries.isEmpty)
+        }
+    }
+
+    @Test func testHistoryFilterSearchHighlightsAndUncachedImageDegradation() async throws {
+        try await MainActor.run {
+            let directory = temporaryDirectory()
+            defer { cleanup(directory) }
+            let store = try ClipboardStore(directory: directory)
+
+            let linkID = try #require(store.recordText("https://ampcode.com/docs?q=Release"))
+            let plainID = try #require(store.recordText("Release checklist for v0.1.14"))
+            let imgWithOCR = try #require(try store.recordImage(image(3)))
+            store.attachOCR("Release notes 16,384 px", to: imgWithOCR)
+            let imgNoOCR = try #require(try store.recordImage(image(4)))
+
+            #expect(HistoryPanel.filterEntries(store.entries, query: "", filter: .all).count == 4)
+            #expect(HistoryPanel.filterEntries(store.entries, query: "", filter: .image).map(\.id) == [imgNoOCR, imgWithOCR])
+            #expect(HistoryPanel.filterEntries(store.entries, query: "", filter: .link).map(\.id) == [linkID])
+            #expect(HistoryPanel.filterEntries(store.entries, query: "", filter: .text).map(\.id) == [plainID])
+            #expect(HistoryPanel.filterEntries(store.entries, query: "release", filter: .image).map(\.id) == [imgWithOCR])
+            #expect(HistoryPanel.filterEntries(store.entries, query: "release", filter: .link).map(\.id) == [linkID])
+
+            // Case-insensitive search highlight ranges.
+            let ranges = EntryFormat.matchRanges(of: "abc", in: "Abc 123 ABC")
+            #expect(ranges.count == 2)
+            #expect(ranges[0] == NSRange(location: 0, length: 3))
+            #expect(ranges[1] == NSRange(location: 8, length: 3))
+            #expect(EntryFormat.matchRanges(of: "   ", in: "Abc").isEmpty)
+
+            // Uncached image with OCR degrades gracefully to copying OCR text on Return.
+            let uncachedOCR = try #require(store.entries.first(where: { $0.id == imgWithOCR }))
+            #expect(HistoryPanel.copyAction(for: uncachedOCR, preferTextOnly: false) == .copyOCRText("Release notes 16,384 px", degradedFromUncachedImage: true))
+            #expect(HistoryPanel.copyAction(for: uncachedOCR, preferTextOnly: true) == .copyOCRText("Release notes 16,384 px", degradedFromUncachedImage: false))
+
+            // Uncached image without OCR reports unavailable instead of throwing/mutating.
+            let uncachedEmpty = try #require(store.entries.first(where: { $0.id == imgNoOCR }))
+            if case .unavailable = HistoryPanel.copyAction(for: uncachedEmpty, preferTextOnly: false) {
+                // Expected graceful fallback.
+            } else {
+                Issue.record("Expected unavailable decision for uncached image with no OCR text")
+            }
+
+            // Cached image copies original on Return, OCR on Shift+Return.
+            try store.setImagePersistenceEnabled(true)
+            let cachedImgID = try #require(try store.recordImage(image(5)))
+            store.attachOCR("Cached OCR", to: cachedImgID)
+            let cachedEntry = try #require(store.entries.first(where: { $0.id == cachedImgID }))
+            #expect(HistoryPanel.copyAction(for: cachedEntry, preferTextOnly: false) == .copyOriginal(.image))
+            #expect(HistoryPanel.copyAction(for: cachedEntry, preferTextOnly: true) == .copyOCRText("Cached OCR", degradedFromUncachedImage: false))
+
+            // Live panel filter & delete integration.
+            let panel = HistoryPanel(store: store)
+            panel.setFilter(.link)
+            #expect(panel.rows.map(\.id) == [linkID])
+            #expect(panel.deleteSelected())
+            #expect(panel.rows.isEmpty)
+            #expect(!store.entries.contains(where: { $0.id == linkID }))
+        }
+    }
+
+    @Test func testCopyNoticeNotchAndFlatLayoutAndExpandedKeyboardRouting() async throws {
+        await MainActor.run {
+            let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+            let notchLayout = CopyNotice.layout(
+                for: screen,
+                safeAreaTop: 38,
+                auxiliaryLeft: CGRect(x: 0, y: 944, width: 660, height: 38),
+                auxiliaryRight: CGRect(x: 852, y: 944, width: 660, height: 38),
+                compactWidth: 380,
+                compactHeight: 36,
+                expandedSize: CGSize(width: 408, height: 270)
+            )
+            #expect(notchLayout.hasNotch)
+            #expect(notchLayout.notchWidth == 192)
+            #expect(notchLayout.compactFrame.maxY == screen.maxY)
+            #expect(notchLayout.expandedFrame.maxY == screen.maxY)
+            #expect(notchLayout.topCornerRadius == 0)
+            #expect(notchLayout.bottomCornerRadius > 0)
+
+            let flatLayout = CopyNotice.layout(
+                for: screen,
+                safeAreaTop: 0,
+                auxiliaryLeft: nil,
+                auxiliaryRight: nil,
+                compactWidth: 260,
+                compactHeight: 34,
+                expandedSize: CGSize(width: 408, height: 240)
+            )
+            #expect(!flatLayout.hasNotch)
+            #expect(flatLayout.compactFrame.maxY == screen.maxY - CopyNotice.flatTopInset)
+            #expect(flatLayout.expandedFrame.maxY == screen.maxY - CopyNotice.flatTopInset)
+            #expect(flatLayout.topCornerRadius == 17)
+
+            // Compact state never hijacks any keys.
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .compact,
+                quickLookVisible: false,
+                keyCode: 49,
+                modifierFlags: [],
+                ocrActionKey: .textDefault,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == nil)
+
+            // Expanded state with default Space textKey: bare Space opens Quick Look;
+            // Shift+Return and Command+C fall back to triggering OCR.
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .expanded,
+                quickLookVisible: false,
+                keyCode: 49,
+                modifierFlags: [],
+                ocrActionKey: .textDefault,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == .toggleQuickLook)
+
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .expanded,
+                quickLookVisible: false,
+                keyCode: 36,
+                modifierFlags: .shift,
+                ocrActionKey: .textDefault,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == .runOCR)
+
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .expanded,
+                quickLookVisible: false,
+                keyCode: 8,
+                modifierFlags: .command,
+                ocrActionKey: .textDefault,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == .runOCR)
+
+            // Expanded state with custom Enter textKey: Enter triggers OCR directly.
+            let enterKey = ActionKey(keyCode: 36, modifiers: 0)
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .expanded,
+                quickLookVisible: false,
+                keyCode: 36,
+                modifierFlags: [],
+                ocrActionKey: enterKey,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == .runOCR)
+
+            // Command+S saves; Quick Look closes on Space or Escape.
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .expanded,
+                quickLookVisible: false,
+                keyCode: 1,
+                modifierFlags: .command,
+                ocrActionKey: enterKey,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == .save)
+
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .expanded,
+                quickLookVisible: true,
+                keyCode: 49,
+                modifierFlags: [],
+                ocrActionKey: enterKey,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == .closeQuickLook)
+
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .expanded,
+                quickLookVisible: false,
+                keyCode: 53,
+                modifierFlags: [],
+                ocrActionKey: enterKey,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == .collapse)
         }
     }
 }
