@@ -211,11 +211,11 @@ public final class ClipboardStore {
         entries.first(where: { $0.id == id })?.sourceBundleID
     }
 
-    public func attachOCR(_ text: String, to id: String) {
+    public func attachOCR(_ text: String, to id: String) throws {
         guard text.utf8.count <= maxOCRBytes,
               let index = entries.firstIndex(where: { $0.id == id && $0.kind == .image }) else { return }
         entries[index].ocrText = text
-        do { try reconcile() } catch { onError?(error) }
+        try reconcile()
     }
 
     public func search(_ query: String) -> [ClipboardEntry] {
@@ -230,21 +230,25 @@ public final class ClipboardStore {
         return entries.filter { matches($0.text) || matches($0.ocrText) }
     }
 
-    public func copy(_ id: String, to pasteboard: NSPasteboard) throws {
+    @discardableResult
+    public func copy(_ id: String, to pasteboard: NSPasteboard) throws -> Int {
         guard let entry = entries.first(where: { $0.id == id }) else { throw ClipboardError.missingEntry }
+        let change: Int
         switch entry.kind {
         case .text:
             guard let text = entry.text else { throw ClipboardError.missingEntry }
-            pasteboard.clearContents()
+            change = pasteboard.clearContents()
             guard pasteboard.setString(text, forType: .string) else { throw ClipboardError.pasteboardWriteFailed }
         case .image:
             guard let url = entry.imageURL else { throw ClipboardError.originalNotSaved }
             guard FileManager.default.fileExists(atPath: url.path) else { throw ClipboardError.missingEntry }
             // PNG bytes are transient; the history holds only its path/thumbnail.
             let data = try Data(contentsOf: url)
-            pasteboard.clearContents()
+            change = pasteboard.clearContents()
             guard pasteboard.setData(data, forType: .png) else { throw ClipboardError.pasteboardWriteFailed }
         }
+        guard pasteboard.changeCount == change else { throw ClipboardError.pasteboardWriteFailed }
+        return change
     }
 
     public func delete(_ id: String) throws {
@@ -260,7 +264,6 @@ public final class ClipboardStore {
             try FileManager.default.removeItem(at: cache.directory)
         }
         entries.removeAll()
-        if imagePersistenceEnabled { try reconcile() }
     }
 
     // The monitor calls maintenance only after a pasteboard change. No display

@@ -85,7 +85,10 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     /// Optional gentle status callback (e.g. when uncached image degrades to OCR text).
     var onNotice: ((String) -> Void)?
 
-    init(store: ClipboardStore) {
+    private let monitor: PasteboardMonitor
+
+    init(store: ClipboardStore, monitor: PasteboardMonitor) {
+        self.monitor = monitor
         self.store = store
         let panel = HistoryWindow(
             contentRect: CGRect(x: 0, y: 0, width: 820, height: 520),
@@ -482,16 +485,15 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         switch decision {
         case .copyOriginal(let kind):
             do {
-                try store.copy(entry.id, to: .general)
+                try monitor.restore(entry.id)
                 finishCopy(kind: kind, degradedNotice: nil)
             } catch {
                 onError?(error)
             }
 
         case .copyOCRText(let text, let degraded):
-            NSPasteboard.general.clearContents()
-            guard NSPasteboard.general.setString(text, forType: .string) else {
-                onError?(ClipboardError.pasteboardWriteFailed)
+            do { try monitor.copyText(text) } catch {
+                onError?(error)
                 return
             }
             let message = degraded ? "未保存原图，已自动复制识别文字" : "已复制识别文字"
@@ -876,7 +878,7 @@ private final class PaperActionButton: NSButton {
             }
             contentTintColor = fg
             attributedTitle = NSAttributedString(
-                string: " " + title,
+                string: title,
                 attributes: [
                     .font: HistoryPalette.mono(12, weight: style == .primary ? .medium : .regular),
                     .foregroundColor: fg
@@ -1749,4 +1751,3 @@ enum EntryFormat {
         return attributed
     }
 }
-

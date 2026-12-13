@@ -336,6 +336,7 @@ public final class OverlayWindowController {
     private func registerSessionKeys() {
         var keys: [(action: SessionHotKeys.Action, keyCode: Int, modifiers: Int)] = [
             (.escape, 53, 0),
+            (.save, 1, 256), // Command+S takes precedence over custom confirmation keys.
             (.confirmText, 36, 512) // Shift+Return, the always-available text confirm
         ]
         keys.append((.confirmText, textKey.keyCode, textKey.modifiers))
@@ -345,7 +346,6 @@ public final class OverlayWindowController {
         if textKey.keyCode == 76 { keys.append((.confirmText, 36, textKey.modifiers)) }
         if imageKey.keyCode == 36 { keys.append((.confirmImage, 76, imageKey.modifiers)) }
         if imageKey.keyCode == 76 { keys.append((.confirmImage, 36, imageKey.modifiers)) }
-        keys.append((.save, 1, 256)) // Command+S saves the capture as PNG
         sessionKeys.onAction = { [weak self] action in
             guard let self else { return }
             if let scrollCapture {

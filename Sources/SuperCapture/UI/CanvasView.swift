@@ -1111,6 +1111,10 @@ final class CanvasView: NSView {
         default: break
         }
 
+        if event.keyCode == 1, event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command {
+            coordinator.save()
+            return
+        }
         if coordinator.textKey.matches(event) || (event.keyCode == 36 && event.modifierFlags.contains(.shift)) {
             coordinator.confirm(textOnly: true)
             coordinator.refresh()
@@ -1122,7 +1126,6 @@ final class CanvasView: NSView {
             return
         }
         switch event.charactersIgnoringModifiers?.lowercased() {
-        case "s" where command: coordinator.save()
         case "c" where command: coordinator.confirm(textOnly: true)
         case "z" where command: coordinator.undo()
         case "r" where !command: coordinator.tool = .rectangle

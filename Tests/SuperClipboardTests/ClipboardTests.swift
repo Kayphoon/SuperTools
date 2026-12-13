@@ -67,7 +67,7 @@ struct ClipboardTests {
             let store = try ClipboardStore(directory: directory)
             try store.setImagePersistenceEnabled(true)
             let id = try #require(try store.recordImage(image()))
-            store.attachOCR("Hello 中文", to: id)
+            try store.attachOCR("Hello 中文", to: id)
             let restored = try ClipboardStore(directory: directory)
             #expect(restored.search("中文").map(\.id) == [id])
             #expect(restored.entries.first?.imageURL != nil)
@@ -309,6 +309,55 @@ struct ClipboardTests {
         }
     }
 
+    @Test @MainActor func conditionalOCRAndRestoreRespectPasteboardOwnership() throws {
+        let directory = temporaryDirectory()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); cleanup(directory) }
+        let store = try ClipboardStore(directory: directory)
+        let monitor = PasteboardMonitor(store: store, pasteboard: board)
+        let original = try #require(store.recordText("original"))
+        let start = monitor.changeCount
+        board.clearContents()
+        board.setString("external", forType: .string)
+        let external = board.changeCount
+        #expect(try !monitor.copyText("stale", ifUnchangedSince: start))
+        #expect(board.changeCount == external)
+        #expect(board.string(forType: .string) == "external")
+        monitor.poll()
+        #expect(try monitor.copyText("fresh", ifUnchangedSince: external))
+        try monitor.restore(original)
+        monitor.poll()
+        #expect(board.string(forType: .string) == "original")
+        #expect(store.entries.compactMap(\.text) == ["fresh", "external", "original"])
+    }
+
+    @Test @MainActor func cacheExpiryAndDeletionLeaveVisionSiblingAlone() throws {
+        let parent = temporaryDirectory()
+        defer { cleanup(parent) }
+        let vision = parent.appendingPathComponent("com.apple.e5rt.e5bundlecache")
+        let directory = parent.appendingPathComponent("clipboard")
+        let fm = FileManager.default
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        try Data([42]).write(to: vision)
+        let store = try ClipboardStore(directory: directory)
+        try store.setImagePersistenceEnabled(true)
+        try store.recordImage(image())
+        let file = try #require(store.entries.first?.imageURL)
+        let index = directory.appendingPathComponent("history.json")
+        for url in [directory, index, file] {
+            let mode = try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+            #expect(mode == (url == directory ? 0o700 : 0o600))
+        }
+        var rows = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [[String: Any]])
+        rows[0]["createdAt"] = Date().timeIntervalSinceReferenceDate - 7 * 86400 - 1
+        try JSONSerialization.data(withJSONObject: rows).write(to: index)
+        let reopened = try ClipboardStore(directory: directory)
+        #expect(reopened.entries.isEmpty)
+        #expect(!fm.fileExists(atPath: file.path))
+        try reopened.setImagePersistenceEnabled(false)
+        #expect(try Data(contentsOf: vision) == Data([42]))
+    }
+
     @Test func testLateOCRCannotResurrectEvictedImageOrChangePasteboard() async throws {
         try await MainActor.run {
             let directory = temporaryDirectory()
@@ -324,7 +373,7 @@ struct ClipboardTests {
             let id = try #require(try monitor.copyImage(image()))
             for number in 1...25 { try store.recordImage(image(number)) }
             try monitor.copyText("newer clipboard")
-            store.attachOCR("secret result", to: id)
+            try store.attachOCR("secret result", to: id)
             #expect(store.search("secret result").count == 0)
             #expect(pasteboard.string(forType: .string) == "newer clipboard")
         }
@@ -394,6 +443,7 @@ struct ClipboardTests {
             let cache = ImageDiskCache(directory: directory)
             #expect(try cache.bytes() <= 50_000_000)
             try store.clear()
+            #expect(!FileManager.default.fileExists(atPath: directory.path))
             #expect(store.entries.count == 0)
             #expect(try ClipboardStore(directory: directory).entries.count == 0)
         }
@@ -548,7 +598,7 @@ struct ClipboardTests {
             defer { cleanup(directory) }
             let store = try ClipboardStore(directory: directory)
             store.recordText("Warm Paper Row")
-            let historyPanel = HistoryPanel(store: store)
+            let historyPanel = HistoryPanel(store: store, monitor: PasteboardMonitor(store: store))
             historyPanel.reload()
             let settingsPanel = SettingsPanel(settings: NativeSettings())
             // Both persistent panels (History and Settings) now share the warm
@@ -600,7 +650,7 @@ struct ClipboardTests {
             let imageA = try #require(try store.recordImage(image(10)))
             let imageB = try #require(try store.recordImage(image(20)))
             let textID = try #require(store.recordText("persisted text"))
-            store.attachOCR("OCR Alpha", to: imageA)
+            try store.attachOCR("OCR Alpha", to: imageA)
 
             let urlA = try #require(store.entries.first(where: { $0.id == imageA })?.imageURL)
             let urlB = try #require(store.entries.first(where: { $0.id == imageB })?.imageURL)
@@ -641,7 +691,7 @@ struct ClipboardTests {
             let linkID = try #require(store.recordText("https://ampcode.com/docs?q=Release"))
             let plainID = try #require(store.recordText("Release checklist for v0.1.14"))
             let imgWithOCR = try #require(try store.recordImage(image(3)))
-            store.attachOCR("Release notes 16,384 px", to: imgWithOCR)
+            try store.attachOCR("Release notes 16,384 px", to: imgWithOCR)
             let imgNoOCR = try #require(try store.recordImage(image(4)))
 
             #expect(HistoryPanel.filterEntries(store.entries, query: "", filter: .all).count == 4)
@@ -674,13 +724,13 @@ struct ClipboardTests {
             // Cached image copies original on Return, OCR on Shift+Return.
             try store.setImagePersistenceEnabled(true)
             let cachedImgID = try #require(try store.recordImage(image(5)))
-            store.attachOCR("Cached OCR", to: cachedImgID)
+            try store.attachOCR("Cached OCR", to: cachedImgID)
             let cachedEntry = try #require(store.entries.first(where: { $0.id == cachedImgID }))
             #expect(HistoryPanel.copyAction(for: cachedEntry, preferTextOnly: false) == .copyOriginal(.image))
             #expect(HistoryPanel.copyAction(for: cachedEntry, preferTextOnly: true) == .copyOCRText("Cached OCR", degradedFromUncachedImage: false))
 
             // Live panel filter & delete integration.
-            let panel = HistoryPanel(store: store)
+            let panel = HistoryPanel(store: store, monitor: PasteboardMonitor(store: store))
             panel.setFilter(.link)
             #expect(panel.rows.map(\.id) == [linkID])
             #expect(panel.deleteSelected())

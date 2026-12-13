@@ -60,7 +60,7 @@ public enum AnnotationRenderer {
             if snapshot == nil || pixelated.contains(where: { $0.insetBy(dx: -2, dy: -2).intersects(rect) }) {
                 snapshot = context.makeImage()
             }
-            guard let current = snapshot else { continue }
+            guard let current = snapshot else { throw CaptureError.allocationFailed }
             pixelated.append(rect)
             let pixelRect = SelectionGeometry.pixels(for: rect, screen: selection,
                                                      width: Int(width), height: Int(height))

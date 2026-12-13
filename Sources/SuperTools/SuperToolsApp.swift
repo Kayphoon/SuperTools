@@ -1,6 +1,7 @@
 import AppKit
 import SuperCapture
 import SuperClipboard
+import UniformTypeIdentifiers
 
 @main
 @MainActor
@@ -110,16 +111,19 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             } else {
                 settings.imagePersistenceEnabled = store.imagePersistenceEnabled
             }
-            monitor = PasteboardMonitor(store: store)
+            let monitor = PasteboardMonitor(store: store)
+            self.monitor = monitor
             store.onError = { [weak self] error in self?.show(error) }
-            monitor?.onError = { [weak self] error in self?.show(error) }
+            monitor.onError = { [weak self] error in self?.show(error) }
             let overlay = OverlayWindowController()
+            overlay.onSave = { [weak self] image in self?.savePNG(image) }
             overlay.onCapture = { [weak self] image, textOnly in self?.captured(image, textOnly: textOnly) }
             overlay.onError = { [weak self] error in self?.show(error) }
             overlay.imageKey = settings.imageKey
             overlay.textKey = settings.textKey
             self.overlay = overlay
-            let history = HistoryPanel(store: store)
+            let history = HistoryPanel(store: store, monitor: monitor)
+            history.onNotice = { [weak self] message in self?.announce(message) }
             history.onError = { [weak self] error in self?.show(error) }
             history.onCopied = { [weak self] kind in self?.announce(kind == .image ? "图片已复制" : "已复制") }
             history.pasteOnSelect = settings.pasteOnSelect
@@ -169,16 +173,21 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     announce(error.localizedDescription)
                 }
             }
-            monitor?.start()
+            monitor.start()
             updater?.start(autoCheck: settings.autoCheckUpdates, autoDownload: settings.autoDownloadUpdates)
             if isHosted {
                 FileHandle.standardInput.readabilityHandler = { [weak self] handle in
-                    let data: Data
-                    do { data = try handle.read(upToCount: 4096) ?? Data() } catch {
-                        fputs("SuperTools stdin: \(error.localizedDescription)\n", stderr)
+                    // Foundation can wait for a full 4096 bytes on an open pipe.
+                    // The host waits for our response before sending its next line.
+                    var bytes = [UInt8](repeating: 0, count: 4096)
+                    let count = Darwin.read(handle.fileDescriptor, &bytes, bytes.count)
+                    guard count >= 0 else {
+                        if errno == EINTR || errno == EAGAIN { return }
+                        perror("SuperTools stdin")
                         DispatchQueue.main.async { NSApp.terminate(nil) }
                         return
                     }
+                    let data = Data(bytes.prefix(count))
                     DispatchQueue.main.async {
                         guard let self else { return }
                         if data.isEmpty {
@@ -464,6 +473,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func capture() {
         Diagnostics.log("menu: capture")
+        cancelRecognition()
         dismissClearConfirmation()
         notice.close()
         history?.window?.orderOut(nil)
@@ -495,7 +505,10 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             return true
         }
         Diagnostics.log("permission: denied")
-        announce("需要屏幕录制权限。请在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 SuperTools，然后重试。")
+        notice.showRecoverableNotice(title: "需要屏幕录制权限", message: "请允许 SuperTools 录制屏幕，然后重试。",
+            action: .init(title: "打开设置", symbolName: "gearshape", isPrimary: true) { [weak self] in
+                self?.openScreenRecordingSettings()
+            })
         openScreenRecordingSettings()
         return false
     }
@@ -530,9 +543,16 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsPanel?.present(with: settings)
     }
 
-    private func captured(_ image: CGImage, textOnly: Bool) {
+    private func cancelRecognition() {
+        ocrSequence += 1
+        ocrTask?.cancel()
+        ocrTask = nil
+    }
+
+    private func captured(_ image: CGImage, textOnly: Bool, historyID: String? = nil) {
         guard let monitor, let store else { return }
-        let initialChange = NSPasteboard.general.changeCount
+        cancelRecognition()
+        let initialChange = monitor.changeCount
         // PNG-encoding and hashing a full-screen Retina capture takes a few hundred
         // milliseconds; doing it inline froze the UI right after the overlay closed.
         // It runs in the background now, chained so two quick captures still reach
@@ -548,32 +568,24 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             copyChain = job
             copy = job
         }
-        // One job at a time, newest wins. A screenshot taken while a previous
-        // recognition was still running used to be refused outright ("正在识别文字"),
-        // which read as the hotkey being dead. Cancel the older job instead: its
-        // only remaining work is filling in history text, and a stale result would
-        // be attached to an entry the user has already scrolled past.
-        ocrTask?.cancel()
-        ocrSequence += 1
         let sequence = ocrSequence
         ocrTask = Task { [weak self] in
             guard let self else { return }
             // Only the newest job owns the slot; a cancelled predecessor finishing
             // later must not clear a task that is already running.
             defer { if sequence == ocrSequence { ocrTask = nil } }
-            var id: String?
+            var id = historyID
             if let copy {
                 let result = await copy.value
-                guard !Task.isCancelled else { return }
+                guard sequence == ocrSequence, !Task.isCancelled else { return }
                 switch result {
-                case .success(nil):
-                    announce("图片已复制，未加入历史")
-                    return
                 case .success(let copied):
                     id = copied
-                    announce("图片已复制")
+                    let thumb = store.entries.first { $0.id == copied }?.thumbnail
+                    showCapture(image, thumbnail: thumb, id: copied, failure: nil)
+                    guard copied != nil else { return }
                 case .failure(let error):
-                    show(error)
+                    showCapture(image, thumbnail: nil, id: nil, failure: error)
                     return
                 }
             }
@@ -581,23 +593,28 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 // The first request in a process pays the whole recogniser load. Say so
                 // instead of leaving the user staring at the same hint for 13 s.
                 let prepared = await ocr.isPrepared
-                announce(prepared ? "正在识别文字…" : "首次识别需加载模型，可能要十几秒…")
+                guard sequence == ocrSequence, !Task.isCancelled else { return }
+                notice.showOngoingOCR(title: "正在本地识别文字", detail: prepared ? "图片不会上传云端。" : "首次加载模型约需十几秒，图片不会上传云端。",
+                                      compactRight: prepared ? "识别中…" : "首次加载约十几秒…") { [weak self] in
+                    guard let self, self.ocrSequence == sequence else { return }
+                    self.cancelRecognition()
+                }
             }
             do {
                 try Task.checkCancellation()
                 let text = try await ocr.recognize(image)
                 try Task.checkCancellation()
+                guard sequence == ocrSequence else { return }
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw OCRFailure.empty }
                 if textOnly {
-                    guard !text.isEmpty else { throw OCRFailure.empty }
-                    // Never clobber a newer copy made while Vision was running.
-                    guard NSPasteboard.general.changeCount == initialChange else {
-                        announce("剪贴板已改变，识别结果未覆盖新内容。")
-                        return
+                    let copied = try monitor.copyText(text, ifUnchangedSince: initialChange)
+                    notice.showOCRResult(text: text, copied: copied, onSave: { [weak self] in self?.savePNG(image) }) { [weak self] value in
+                        do { try monitor.copyText(value) } catch { self?.show(error) }
                     }
-                    try monitor.copyText(text)
-                    announce("文字已复制")
-                } else if let id {
-                    store.attachOCR(text, to: id)
+                }
+                if let id {
+                    do { try store.attachOCR(text, to: id) }
+                    catch { Diagnostics.log("ocr: index write failed") }
                     history?.reload()
                 }
             } catch is CancellationError {
@@ -606,7 +623,48 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 // Indexing an image is best-effort: a picture with no text simply has
                 // nothing to index, so it must not raise a visible error. Only the
                 // explicit text action reports back to the user.
-                if textOnly { show(error) }
+                guard textOnly, sequence == ocrSequence, !Task.isCancelled else { return }
+                notice.showRecoverableNotice(title: "取字未完成", message: error.localizedDescription,
+                    action: .init(title: "另存为 PNG", symbolName: "square.and.arrow.down") { [weak self] in self?.savePNG(image) })
+            }
+        }
+    }
+
+    private func showCapture(_ image: CGImage, thumbnail: CGImage?, id: String?, failure: Error?) {
+        let save: () -> Void = { [weak self] in self?.savePNG(image) }
+        let recognize: () -> Void = { [weak self] in self?.captured(image, textOnly: true, historyID: id) }
+        if id == nil {
+            notice.showTallImageWarning(image: image, thumbnail: try? ImageDiskCache.thumbnail(image),
+                                        heightPixels: image.height, failure: failure, ocrActionKey: settings.textKey,
+                                        onSave: save, onOCR: recognize)
+        } else {
+            notice.showCapturePreview(image: image, thumbnail: thumbnail, dimensions: "\(image.width)×\(image.height)",
+                                      metadata: "PNG", ocrActionKey: settings.textKey, onSave: save, onOCR: recognize)
+        }
+    }
+
+    private func savePNG(_ image: CGImage) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        let timestamp = DateFormatter()
+        timestamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        panel.nameFieldStringValue = "SuperTools \(timestamp.string(from: Date())).png"
+        let sequence = ocrSequence
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try ImageDiskCache.pngData(image).write(to: url, options: .atomic)
+                    }.value
+                    guard let self, self.ocrSequence == sequence else { return }
+                    self.announce("PNG 已保存")
+                } catch {
+                    guard let self, self.ocrSequence == sequence else { return }
+                    self.notice.showRecoverableNotice(title: "PNG 保存失败", message: error.localizedDescription, tone: .error,
+                        action: .init(title: "重试", symbolName: "arrow.clockwise") { [weak self] in self?.savePNG(image) })
+                }
             }
         }
     }

@@ -282,20 +282,21 @@ final class CopyNotice: NSObject, NSWindowDelegate {
     /// Morphs an ongoing OCR island in-place (or opens a new one) with selectable OCR text.
     func showOCRResult(
         text: String,
-        summary: String? = nil,
+        copied: Bool,
+        onSave: (() -> Void)? = nil,
         onCopyText: ((String) -> Void)? = nil
     ) {
-        let right = summary ?? "\(text.count) 字已复制"
         let notice = Notice(
             leftText: "OCR 完成",
-            rightText: right,
-            expandedTitle: "已识别 \(text.count) 字并复制",
-            tone: .success,
-            lifecycle: .transient(2.6),
+            rightText: copied ? "\(text.count) 字已复制" : "未覆盖剪贴板",
+            expandedTitle: copied ? "已识别 \(text.count) 字并复制" : "剪贴板已改变，未覆盖 · 可点击复制",
+            tone: copied ? .success : .warning,
+            lifecycle: copied ? .transient(2.6) : .persistent,
             preview: Preview(
                 detailText: text,
                 isTextSelectable: true
             ),
+            onSave: onSave,
             onCopyText: onCopyText
         )
         show(notice)
@@ -307,6 +308,7 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         image: CGImage,
         thumbnail: CGImage? = nil,
         heightPixels: Int,
+        failure: Error? = nil,
         ocrActionKey: ActionKey = .textDefault,
         onSave: (() -> Void)? = nil,
         onOCR: (() -> Void)? = nil
@@ -315,14 +317,14 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         let dims = "\(image.width)×\(formattedHeight) px"
         let notice = Notice(
             leftText: "\(formattedHeight) px",
-            rightText: "未入历史",
-            expandedTitle: "已复制超长图（未入历史）",
+            rightText: failure == nil ? "未入历史" : "未复制",
+            expandedTitle: failure != nil ? "未复制 · 请另存为 PNG" : (heightPixels > 16_384 ? "已复制超长图（未入历史）" : "图片已复制，未加入历史"),
             tone: .warning,
             lifecycle: .recoverable(6.0),
             preview: Preview(
                 thumbnail: thumbnail ?? image,
                 fullImage: image,
-                detailText: "超过 16,384 px 历史上限，建议另存为 PNG 防止剪贴板被覆盖。",
+                detailText: failure?.localizedDescription ?? "请另存为 PNG，避免剪贴板被覆盖后丢失原图。",
                 isTextSelectable: false,
                 dimensionsLabel: dims,
                 metadataLabel: "PNG · \(dims)"
@@ -385,12 +387,18 @@ final class CopyNotice: NSObject, NSWindowDelegate {
             if notice.preview?.displayImage == nil { closeQuickLook() }
             phase = targetPhase
             panel?.allowsKeyFocus = (targetPhase == .expanded)
+            if targetPhase == .compact, panel?.isKeyWindow == true { panel?.resignKey() }
             updateSurfaceContent(notice: notice, layout: layout, phase: targetPhase)
             let frame = targetPhase == .expanded ? layout.expandedFrame : layout.compactFrame
             animateMorph(to: frame, layout: layout, expanded: targetPhase == .expanded)
         }
 
-        scheduleLifecycleDismissIfNeeded()
+        // A morph can interrupt either hover delay. Resume the pending transition.
+        if (phase == .expanded && !isHovered) || (phase == .compact && isHovered) {
+            handleHoverChanged(isHovered)
+        } else {
+            scheduleLifecycleDismissIfNeeded()
+        }
     }
 
     func close() {
@@ -542,15 +550,13 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         let flags = modifierFlags.intersection([.command, .shift, .option, .control])
         let code = Int(keyCode)
 
+        guard phase == .expanded else { return nil }
         if quickLookVisible {
             if code == kVK_Escape && flags.isEmpty { return .closeQuickLook }
             if code == kVK_Space && flags.isEmpty { return .closeQuickLook }
             if code == kVK_ANSI_S && flags == .command && hasSave { return .save }
             return nil
         }
-
-        // Compact / hidden never intercepts any key.
-        guard phase == .expanded else { return nil }
 
         if code == kVK_Escape && flags.isEmpty {
             return .collapse
@@ -937,7 +943,12 @@ final class CopyNotice: NSObject, NSWindowDelegate {
 
     private func handleKeyEvent(_ event: NSEvent) -> Bool {
         guard let notice = currentNotice else { return false }
-        let hasSelection = surfaceView?.hasSelectedPreviewText ?? false
+        let selection = surfaceView?.selectedPreviewText
+        if phase == .expanded, let selection, let copy = notice.onCopyText,
+           event.keyCode == kVK_ANSI_C, event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command {
+            copy(selection)
+            return true
+        }
         guard let command = Self.resolveExpandedCommand(
             phase: phase,
             quickLookVisible: isQuickLookVisible,
@@ -947,8 +958,8 @@ final class CopyNotice: NSObject, NSWindowDelegate {
             hasImage: notice.preview?.displayImage != nil,
             hasOCR: notice.onOCR != nil,
             hasSave: notice.onSave != nil,
-            hasCopyableText: notice.preview?.isTextSelectable == true && !(notice.preview?.detailText?.isEmpty ?? true),
-            hasTextSelection: hasSelection
+            hasCopyableText: notice.onCopyText != nil,
+            hasTextSelection: selection != nil
         ) else {
             return false
         }
@@ -964,11 +975,13 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         case .save:
             closeQuickLook()
             notice.onSave?()
-            showEphemeralFeedback("已触发保存")
         case .copyText:
             copyPreviewText()
         case .collapse:
-            if notice.lifecycle == .persistent {
+            if let cancel = notice.onCancel {
+                cancel()
+                animateDismissOut()
+            } else if notice.lifecycle == .persistent {
                 animateDismissOut()
             } else {
                 collapse()
@@ -981,12 +994,8 @@ final class CopyNotice: NSObject, NSWindowDelegate {
 
     private func copyPreviewText() {
         guard let notice = currentNotice, let text = notice.preview?.detailText, !text.isEmpty else { return }
-        if let onCopyText = notice.onCopyText {
-            onCopyText(text)
-        } else {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-        }
+        notice.onCopyText?(text)
+        guard currentNotice?.onCopyText != nil else { return }
         showEphemeralFeedback("已复制 \(text.count) 字")
     }
 
@@ -1091,16 +1100,13 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         }
 
         if let onSave = notice.onSave {
-            let title = notice.tone == .warning ? "另存为 PNG" : "保存"
+            let title = notice.tone == .warning && notice.onCopyText == nil ? "另存为 PNG" : "保存"
             actions.append(Action(
                 title: title,
                 symbolName: "square.and.arrow.down",
-                isPrimary: actions.isEmpty,
+                isPrimary: actions.isEmpty && notice.onCopyText == nil,
                 toolTip: "保存为 PNG（⌘S）",
-                handler: { [weak self] in
-                    onSave()
-                    self?.showEphemeralFeedback("已触发保存")
-                }
+                handler: onSave
             ))
         }
 
@@ -1129,13 +1135,11 @@ final class CopyNotice: NSObject, NSWindowDelegate {
             ))
         }
 
-        if notice.preview?.isTextSelectable == true,
-           let detail = notice.preview?.detailText, !detail.isEmpty,
-           notice.tone != .error {
+        if notice.onCopyText != nil {
             actions.append(Action(
                 title: "复制",
                 symbolName: "doc.on.doc",
-                isPrimary: actions.isEmpty,
+                isPrimary: true,
                 toolTip: "再次复制识别文字（⌘C）",
                 handler: { [weak self] in
                     self?.copyPreviewText()
@@ -1217,9 +1221,9 @@ private final class IslandSurfaceView: NSView {
     private var hasNotch = true
     private var actionHandlers: [() -> Void] = []
 
-    var hasSelectedPreviewText: Bool {
-        guard let tv = selectableTextView else { return false }
-        return tv.selectedRange().length > 0
+    var selectedPreviewText: String? {
+        guard let tv = selectableTextView, tv.selectedRange().length > 0 else { return nil }
+        return (tv.string as NSString).substring(with: tv.selectedRange())
     }
 
     override init(frame frameRect: NSRect) {
@@ -1534,7 +1538,11 @@ private final class IslandSurfaceView: NSView {
             card.layer?.borderColor = NSColor(srgbRed: 247 / 255, green: 245 / 255, blue: 239 / 255, alpha: 0.14).cgColor
 
             let imgView = NSImageView()
-            imgView.image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            // Keep the image's intrinsic size inside the card even for a 24k scroll capture.
+            let scale = min(1, 356 / CGFloat(cgImage.width), 106 / CGFloat(cgImage.height))
+            imgView.image = NSImage(cgImage: cgImage, size: NSSize(width: CGFloat(cgImage.width) * scale,
+                                                                   height: CGFloat(cgImage.height) * scale))
+            imgView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
             imgView.imageScaling = .scaleProportionallyDown
             imgView.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(imgView)
@@ -1777,7 +1785,7 @@ private final class IslandActionButton: NSButton {
         let textColor = NSColor(srgbRed: 247 / 255, green: 245 / 255, blue: 239 / 255, alpha: 1)
         contentTintColor = textColor
         attributedTitle = NSAttributedString(
-            string: " " + title,
+            string: title,
             attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: 12, weight: isPrimary ? .medium : .regular),
                 .foregroundColor: textColor

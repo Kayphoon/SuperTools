@@ -144,10 +144,21 @@ public final class PasteboardMonitor {
         return try? store.recordImage(history, source: Bundle.main.bundleIdentifier)
     }
 
-    public func copyText(_ text: String) throws {
-        pasteboard.clearContents()
-        guard pasteboard.setString(text, forType: .string) else { throw ClipboardError.pasteboardWriteFailed }
-        lastChange = pasteboard.changeCount
+    public func restore(_ id: String) throws {
+        lastChange = try store.copy(id, to: pasteboard)
+    }
+
+    public var changeCount: Int { pasteboard.changeCount }
+
+    @discardableResult
+    public func copyText(_ text: String, ifUnchangedSince expected: Int? = nil) throws -> Bool {
+        if let expected, expected != pasteboard.changeCount { return false }
+        let change = pasteboard.clearContents()
+        guard pasteboard.setString(text, forType: .string), pasteboard.changeCount == change else {
+            throw ClipboardError.pasteboardWriteFailed
+        }
+        lastChange = change
         store.recordText(text, source: Bundle.main.bundleIdentifier)
+        return true
     }
 }

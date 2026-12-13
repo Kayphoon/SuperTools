@@ -36,7 +36,7 @@ public final class ImageDiskCache {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    nonisolated static func thumbnail(_ image: CGImage) throws -> CGImage {
+    public nonisolated static func thumbnail(_ image: CGImage) throws -> CGImage {
         let ratio = min(1, 128 / CGFloat(max(image.width, image.height)))
         let width = max(1, Int(CGFloat(image.width) * ratio))
         let height = max(1, Int(CGFloat(image.height) * ratio))
@@ -77,7 +77,7 @@ public final class ImageDiskCache {
 
     /// PNG encoding of a full-size capture takes hundreds of milliseconds,
     /// so callers prepare it off the main thread and hand the bytes in.
-    nonisolated static func pngData(_ image: CGImage) throws -> Data {
+    public nonisolated static func pngData(_ image: CGImage) throws -> Data {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
             throw ClipboardError.encodingFailed
