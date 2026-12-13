@@ -247,6 +247,14 @@ public final class ClipboardStore {
         }
     }
 
+    public func delete(_ id: String) throws {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else {
+            throw ClipboardError.missingEntry
+        }
+        entries.remove(at: index)
+        try reconcile()
+    }
+
     public func clear() throws {
         if FileManager.default.fileExists(atPath: cache.directory.path) {
             try FileManager.default.removeItem(at: cache.directory)
