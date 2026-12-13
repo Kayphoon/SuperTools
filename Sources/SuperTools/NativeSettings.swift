@@ -109,14 +109,15 @@ struct NativeSettings: Codable, Equatable {
     var pasteOnSelect = false
     /// Catch the capture shortcut with an event tap so an open menu (menu bar,
     /// status item, context menu) stays on screen for the grab. Needs
-    /// Accessibility; off by default so a fresh install asks nothing.
+    /// Accessibility; standalone mode also enables the tap when already trusted.
+    /// This flag preserves explicit opt-in while permission is still pending.
     var keepMenusOpen = false
     /// Keep every hotkey working but stop drawing the status item. A menu bar app
     /// with no icon needs an escape hatch, so launching the app again asks the
     /// running instance to show the icon and the preferences window.
     var hideMenuBarIcon = false
-    /// Update pipeline: check GitHub Releases on launch and daily, download in
-    /// the background, but never install without an explicit user confirmation.
+    /// Check GitHub Releases on launch and daily. Verified updates install
+    /// automatically once no capture session is active.
     var autoCheckUpdates = true
     var autoDownloadUpdates = true
 
@@ -251,12 +252,12 @@ enum NativeSettingsError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidRequest: return "Invalid native settings request; use a positive integer id and a supported action."
-        case .invalidShortcut: return "Use a key code from 0 through 127 with Command, Option or Control; only Command, Shift, Option and Control are supported."
-        case .duplicateShortcuts: return "Capture and clipboard history need different shortcuts."
+        case .invalidRequest: return "设置请求无效。请使用正整数作为请求编号，并指定受支持的操作。"
+        case .invalidShortcut: return "请使用 0 到 127 范围内的键码，并至少按住 ⌘、⌥ 或 ⌃ 中的一个键。仅支持 ⌘、⇧、⌥ 和 ⌃ 修饰键。"
+        case .duplicateShortcuts: return "截图和剪贴板历史不能使用同一组快捷键。"
         case .duplicateActionKeys: return "「复制图片」和「识别文字」不能是同一个键。"
-        case .lineTooLong: return "Native settings request exceeds the 8192-byte line limit."
-        case .unavailable: return "Native clipboard store is unavailable."
+        case .lineTooLong: return "设置请求超过单行 8192 字节的上限。"
+        case .unavailable: return "剪贴板历史暂不可用。"
         }
     }
 }

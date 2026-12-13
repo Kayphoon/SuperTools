@@ -19,7 +19,17 @@ enum SuperToolsApp {
 }
 
 @MainActor
-final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
+final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private final class ClearHistoryPanel: NSPanel {
+        override func sendEvent(_ event: NSEvent) {
+            if event.type == .keyDown, event.charactersIgnoringModifiers == "\u{1b}" {
+                orderOut(nil)
+                return
+            }
+            super.sendEvent(event)
+        }
+    }
+
     private var statusItem: NSStatusItem?
     private var menuAppearanceObservation: NSKeyValueObservation?
     private var store: ClipboardStore?
@@ -30,11 +40,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     private var settingsPanel: SettingsPanel?
     private var updater: Updater?
     private let keys = GlobalHotKeys()
+    private var hotKeysRegistered = false
     private let menuKeyTap = MenuKeyTap()
     /// When the last capture was started, so the event tap and the Carbon hot
     /// key reporting the same key press start one capture, not two.
     private var lastCaptureTrigger: Date?
-    private var delayedCaptureWork: DispatchWorkItem?
     private let ocr = OCRService()
     private let notice = CopyNotice()
     private var ocrTask: Task<Void, Never>?
@@ -43,18 +53,12 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     private var pendingInput = Data()
     private var discardingInput = false
     private var settings = NativeSettings()
-    private var captureItem: NSMenuItem?
-    private var historyItem: NSMenuItem?
-    private var updateItem: NSMenuItem?
+    private var clearConfirmation: NSPanel?
 
     /// Hosted mode is driven by the external desktop host over stdin/stdout;
     /// the update pipeline belongs to standalone mode only — the host owns
     /// the app bundle's lifecycle there.
     private var isHosted: Bool { CommandLine.arguments.contains("--hosted") }
-    private var persistenceItem: NSMenuItem?
-    private var hideMenuItem: NSMenuItem?
-    private var clearItem: NSMenuItem?
-    private var resetClear: DispatchWorkItem?
 
     /// Posted by a second launch so a hidden status item can come back. A menu bar
     /// app without an icon has no other in-app way to reach its preferences.
@@ -62,7 +66,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Diagnostics.log("launch: pid \(ProcessInfo.processInfo.processIdentifier) bundle=\(Bundle.main.bundleIdentifier ?? "nil")")
-        Diagnostics.log("launch: screens=\(NSScreen.screens.count) screenAccess=\(CGPreflightScreenCaptureAccess())")
+        Diagnostics.log("launch: screens=\(NSScreen.screens.count)")
         Diagnostics.log("launch: args=[\(CommandLine.arguments.dropFirst().joined(separator: " "))]")
         // A second launch is the only way back from a hidden menu bar icon, so it
         // asks the running instance to show the icon and exits. Starting a second copy
@@ -121,7 +125,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             history.pasteOnSelect = settings.pasteOnSelect
             history.onAutoPaste = { [weak self] target in self?.autoPaste(into: target) }
             self.history = history
-            let settingsPanel = SettingsPanel(settings: settings)
+            let settingsPanel = SettingsPanel(settings: settings, isHosted: isHosted)
             settingsPanel.onApply = { [weak self] updated in
                 guard let self else { return }
                 try self.applySettings(updated)
@@ -130,28 +134,36 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             self.settingsPanel = settingsPanel
             if !isHosted {
                 let updater = Updater()
-                updater.onStateChange = { [weak self] state in self?.updateStateChanged(state) }
+                updater.onStateChange = { [weak settingsPanel] state in
+                    Diagnostics.log("update: state=\(state)")
+                    settingsPanel?.updateUpdaterState(state)
+                }
                 // Updates install themselves once verified; the gate keeps an
                 // install from replacing the app mid-capture.
                 updater.installGate = { [weak self] in !(self?.overlay?.isCaptureActive ?? false) }
                 updater.onUpToDate = { [weak self] in self?.announce("已是最新版本") }
                 updater.onCheckFailed = { [weak self] message in self?.announce(message) }
                 self.updater = updater
+                settingsPanel.onCheckUpdates = { [weak updater] in
+                    guard let updater else { return }
+                    if case .available = updater.state {
+                        updater.downloadNow()
+                    } else {
+                        updater.checkNow(userInitiated: true)
+                    }
+                }
             }
-            settingsPanel.onCheckUpdates = { [weak self] in self?.updater?.checkNow(userInitiated: true) }
             settingsPanel.storageProvider = { [weak store] in store?.storageUsage() }
             installMenu()
             observeShowMenuBarRequest()
             keys.capture = { [weak self] in self?.triggerCapture() }
             menuKeyTap.onCapture = { [weak self] in self?.triggerCapture() }
             keys.history = { [weak self] in self?.showHistory() }
-            let hosted = CommandLine.arguments.contains("--hosted")
-            if !hosted {
+            if !isHosted {
                 do {
                     try keys.start(capture: settings.captureShortcut, history: settings.historyShortcut)
-                    // No permission prompt here: the tap only installs when the
-                    // user enabled it and Accessibility is already granted.
-                    menuKeyTap.update(enabled: settings.keepMenusOpen, shortcut: settings.captureShortcut)
+                    hotKeysRegistered = true
+                    refreshMenuKeyTap()
                 } catch {
                     fputs("SuperTools: \(error.localizedDescription)\n", stderr)
                     announce(error.localizedDescription)
@@ -159,7 +171,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             }
             monitor?.start()
             updater?.start(autoCheck: settings.autoCheckUpdates, autoDownload: settings.autoDownloadUpdates)
-            if hosted {
+            if isHosted {
                 FileHandle.standardInput.readabilityHandler = { [weak self] handle in
                     let data: Data
                     do { data = try handle.read(upToCount: 4096) ?? Data() } catch {
@@ -189,6 +201,25 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func refreshMenuKeyTap() {
+        let enabled = Self.shouldEnableMenuKeyTap(isHosted: isHosted, hotKeysRegistered: hotKeysRegistered,
+                                                  requested: settings.keepMenusOpen, isTrusted: PasteSynthesizer.isTrusted)
+        menuKeyTap.update(enabled: enabled, shortcut: settings.captureShortcut)
+    }
+
+    static func shouldEnableMenuKeyTap(isHosted: Bool, hotKeysRegistered: Bool, requested: Bool,
+                                       isTrusted: @autoclosure () -> Bool) -> Bool {
+        // MenuKeyTap itself checks trust before installing and keeps polling
+        // when the user explicitly requested the feature and a grant is pending.
+        !isHosted && hotKeysRegistered && (requested || isTrusted())
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard settingsPanel != nil else { return }
+        refreshMenuKeyTap()
+        settingsPanel?.refreshMenuPermission()
+    }
+
     private func applySettings(_ configuration: NativeSettings) throws {
         guard let store else { throw NativeSettingsError.unavailable }
         try configuration.validate()
@@ -197,26 +228,24 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             try store.setLimit(configuration.clipboardHistoryLimit)
             try store.setImagePersistenceEnabled(configuration.imagePersistenceEnabled)
         }
+        hotKeysRegistered = true
         settings = configuration
         settings.imagePersistenceEnabled = store.imagePersistenceEnabled
         overlay?.imageKey = settings.imageKey
         overlay?.textKey = settings.textKey
         history?.pasteOnSelect = settings.pasteOnSelect
-        if !isHosted {
-            menuKeyTap.update(enabled: settings.keepMenusOpen, shortcut: settings.captureShortcut)
-        }
+        refreshMenuKeyTap()
         try settingsStore?.save(settings)
         // Turning auto-paste on is the moment to ask: the user just expressed intent,
         // and the prompt is what puts the app into the Accessibility list at all.
         if settings.pasteOnSelect, !PasteSynthesizer.isTrusted {
             PasteSynthesizer.requestPermission()
             PasteSynthesizer.openAccessibilitySettings()
-        } else if menuTapTurnedOn, !PasteSynthesizer.isTrusted {
+        } else if menuTapTurnedOn, !isHosted, !PasteSynthesizer.isTrusted {
             // Same moment for the menu tap: the user just turned it on.
             PasteSynthesizer.requestPermission()
             PasteSynthesizer.openAccessibilitySettings()
         }
-        updateMenu()
         applyMenuBarVisibility()
         updater?.preferencesChanged(check: settings.autoCheckUpdates, download: settings.autoDownloadUpdates)
         settingsPanel?.update(settings: settings)
@@ -294,8 +323,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                 try applySettings(configuration)
             case "clearHistory":
                 try store.clear()
-                resetClear?.cancel()
-                clearItem?.title = "清空历史"
+                dismissClearConfirmation()
                 history?.reload()
             default:
                 throw NativeSettingsError.invalidRequest
@@ -341,60 +369,49 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
                 button.image = Self.menuBarImage(for: button.effectiveAppearance)
             }
         }
-        let menu = NSMenu()
-        let capture = action("截图", #selector(capture))
-        menu.addItem(capture)
-        captureItem = capture
-        menu.addItem(action("3 秒后截图（可先打开菜单）", #selector(delayedCapture)))
-        let history = action("剪贴板历史", #selector(showHistory))
-        menu.addItem(history)
-        historyItem = history
-        menu.addItem(.separator())
-        let persistence = action("保存图片历史到缓存（最多 25 张 / 50 MB）", #selector(togglePersistence))
-        persistence.state = store?.imagePersistenceEnabled == true ? .on : .off
-        menu.addItem(persistence)
-        persistenceItem = persistence
-        let clear = action("清空历史", #selector(clearHistory))
-        menu.addItem(clear)
-        clearItem = clear
-        menu.addItem(.separator())
-        menu.addItem(action("打开屏幕录制权限设置…", #selector(openScreenRecordingSettings)))
-        menu.addItem(.separator())
-        let preferences = action("设置…", #selector(showSettings))
-        preferences.keyEquivalent = ","
-        menu.addItem(preferences)
-        if !isHosted {
-            let update = action("检查更新…", #selector(updateMenuClicked))
-            menu.addItem(update)
-            updateItem = update
-        }
-        menu.addItem(.separator())
-        let hideIcon = action("隐藏菜单栏图标", #selector(toggleMenuBarIcon))
-        hideIcon.state = settings.hideMenuBarIcon ? .on : .off
-        menu.addItem(hideIcon)
-        hideMenuItem = hideIcon
-        menu.addItem(.separator())
-        menu.addItem(action("退出 SuperTools", #selector(quit)))
-        item.menu = menu
+        item.menu = makeStatusMenu()
         statusItem = item
-        updateMenu()
         applyMenuBarVisibility()
     }
 
-    private func updateMenu() {
-        captureItem?.keyEquivalent = settings.captureShortcut.keyEquivalent
-        captureItem?.keyEquivalentModifierMask = settings.captureShortcut.menuModifiers
-        historyItem?.keyEquivalent = settings.historyShortcut.keyEquivalent
-        historyItem?.keyEquivalentModifierMask = settings.historyShortcut.menuModifiers
-        persistenceItem?.state = settings.imagePersistenceEnabled ? .on : .off
-        hideMenuItem?.state = settings.hideMenuBarIcon ? .on : .off
+    func makeStatusMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.addItem(action("框选 / 窗口截图", #selector(capture)))
+        menu.addItem(action("剪贴板历史", #selector(showHistory)))
+        menu.addItem(action("清空历史…", #selector(clearHistory)))
+        menu.addItem(action("偏好设置…", #selector(showSettings), keyEquivalent: ","))
+        menu.addItem(action("退出 SuperTools", #selector(quit), keyEquivalent: "q"))
+        return menu
     }
 
-    private func action(_ title: String, _ selector: Selector) -> NSMenuItem {
-        let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshStatusMenu(menu, settings: settings, hasScreenAccess: CGPreflightScreenCaptureAccess())
+        refreshMenuKeyTap()
+    }
+
+    func refreshStatusMenu(_ menu: NSMenu, settings: NativeSettings, hasScreenAccess: Bool) {
+        let permissionAction = #selector(openScreenRecordingSettings)
+        let permissionItem = menu.items.first { $0.action == permissionAction }
+        if hasScreenAccess {
+            if let permissionItem { menu.removeItem(permissionItem) }
+        } else if permissionItem == nil {
+            menu.insertItem(action("打开屏幕录制权限设置…", permissionAction), at: 0)
+        }
+        for (selector, shortcut) in [(#selector(capture), settings.captureShortcut),
+                                     (#selector(showHistory), settings.historyShortcut)] {
+            let item = menu.items.first { $0.action == selector }
+            item?.keyEquivalent = shortcut.keyEquivalent
+            item?.keyEquivalentModifierMask = shortcut.menuModifiers
+        }
+    }
+
+    private func action(_ title: String, _ selector: Selector, keyEquivalent: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: selector, keyEquivalent: keyEquivalent)
         item.target = self
         return item
     }
+
     @objc private func openScreenRecordingSettings() {
         Diagnostics.log("openScreenRecordingSettings: preflight=\(CGPreflightScreenCaptureAccess())")
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
@@ -412,19 +429,6 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         Diagnostics.log("menu: status item visible=\(visible)")
     }
 
-    @objc private func toggleMenuBarIcon() {
-        var updated = settings
-        updated.hideMenuBarIcon.toggle()
-        do {
-            try applySettings(updated)
-            if updated.hideMenuBarIcon {
-                announce("菜单栏图标已隐藏。快捷键照常可用，再次打开 SuperTools 即可恢复。")
-            } else {
-                announce("菜单栏图标已恢复")
-            }
-        } catch { show(error) }
-    }
-
     private func observeShowMenuBarRequest() {
         DistributedNotificationCenter.default().addObserver(
             forName: Self.showMenuBarRequest, object: nil, queue: .main
@@ -438,7 +442,6 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         Diagnostics.log("menu: reveal requested by a second launch")
         settings.hideMenuBarIcon = false
         try? settingsStore?.save(settings)
-        updateMenu()
         applyMenuBarVisibility()
         settingsPanel?.update(settings: settings)
         showSettings()
@@ -459,26 +462,9 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
 
     static let duplicateTriggerWindow: TimeInterval = 0.5
 
-    /// Self-timer capture: the way to get a menu into the picture without the
-    /// Accessibility permission. The user starts the timer, opens the menu, and
-    /// the grab happens with no key press that could close it.
-    @objc private func delayedCapture() {
-        delayedCaptureWork?.cancel()
-        announce("3 秒后截图，现在可以打开要截的菜单")
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            delayedCaptureWork = nil
-            lastCaptureTrigger = Date()
-            capture()
-        }
-        delayedCaptureWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
-    }
-
     @objc private func capture() {
         Diagnostics.log("menu: capture")
-        delayedCaptureWork?.cancel()
-        delayedCaptureWork = nil
+        dismissClearConfirmation()
         notice.close()
         history?.window?.orderOut(nil)
         settingsPanel?.window?.orderOut(nil)
@@ -542,43 +528,6 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showSettings() {
         overlay?.cancel()
         settingsPanel?.present(with: settings)
-    }
-
-    // MARK: - Updates
-
-    private func updateStateChanged(_ state: UpdateState) {
-        Diagnostics.log("update: state=\(state)")
-        guard let updateItem else { return }
-        switch state {
-        case .idle, .upToDate, .failed:
-            updateItem.title = "检查更新…"
-            updateItem.isEnabled = true
-        case .checking:
-            updateItem.title = "正在检查更新…"
-            updateItem.isEnabled = false
-        case .available(let version):
-            updateItem.title = "下载新版本 \(version)…"
-            updateItem.isEnabled = true
-        case .downloading(let version):
-            updateItem.title = "正在下载 \(version)…"
-            updateItem.isEnabled = false
-        case .ready(let version):
-            updateItem.title = "新版本 \(version) 将自动安装"
-            updateItem.isEnabled = false
-        case .installing:
-            updateItem.title = "正在安装…"
-            updateItem.isEnabled = false
-        }
-    }
-
-    @objc private func updateMenuClicked() {
-        guard let updater else { return }
-        switch updater.state {
-        case .available:
-            updater.downloadNow()
-        default:
-            updater.checkNow(userInitiated: true)
-        }
     }
 
     private func captured(_ image: CGImage, textOnly: Bool) {
@@ -662,33 +611,51 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func togglePersistence() {
-        guard let store else { return }
-        do {
-            try store.setImagePersistenceEnabled(!store.imagePersistenceEnabled)
-            settings.imagePersistenceEnabled = store.imagePersistenceEnabled
-            try settingsStore?.save(settings)
-            updateMenu()
-            settingsPanel?.update(settings: settings)
-            history?.reload()
-            emit("SUPERIU_NATIVE_SETTINGS ", settings)
-        } catch { show(error) }
+    @objc private func clearHistory() {
+        // Present without a nested modal loop in the menu bar app.
+        let panel = clearConfirmation ?? makeClearConfirmation()
+        clearConfirmation = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.center()
+        panel.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func clearHistory() {
-        guard let clearItem else { return }
-        if clearItem.title != "确认清空历史" {
-            clearItem.title = "确认清空历史"
-            resetClear?.cancel()
-            let reset = DispatchWorkItem { [weak self] in self?.clearItem?.title = "清空历史" }
-            resetClear = reset
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: reset)
-            statusItem?.menu?.cancelTrackingWithoutAnimation()
-            statusItem?.button?.performClick(nil)
-            return
-        }
-        resetClear?.cancel()
-        clearItem.title = "清空历史"
+    private func makeClearConfirmation() -> NSPanel {
+        let panel = ClearHistoryPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 130),
+                                      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        panel.title = "清空剪贴板历史？"
+        panel.isReleasedWhenClosed = false
+        let message = NSTextField(wrappingLabelWithString: "历史条目和已缓存的图片将被删除。此操作无法撤销。")
+        let cancel = NSButton(title: "取消", target: self, action: #selector(dismissClearConfirmation))
+        cancel.keyEquivalent = "\r"
+        let clear = NSButton(title: "清空历史", target: self, action: #selector(confirmClearHistory))
+        clear.hasDestructiveAction = true
+        clear.attributedTitle = NSAttributedString(string: clear.title, attributes: [.foregroundColor: NSColor.systemRed])
+        let buttons = NSStackView(views: [cancel, clear])
+        let stack = NSStackView(views: [message, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .trailing
+        stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        panel.contentView = content
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            message.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
+        panel.defaultButtonCell = cancel.cell as? NSButtonCell
+        return panel
+    }
+
+    @objc private func dismissClearConfirmation() {
+        clearConfirmation?.orderOut(nil)
+    }
+
+    @objc private func confirmClearHistory() {
+        dismissClearConfirmation()
         do { try store?.clear(); history?.reload() } catch { show(error) }
     }
 
@@ -716,14 +683,13 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         FileHandle.standardInput.readabilityHandler = nil
-        resetClear?.cancel()
+        dismissClearConfirmation()
         ocrTask?.cancel()
         ocrTask = nil
         overlay?.stop()
         monitor?.stop()
         keys.stop()
         menuKeyTap.update(enabled: false, shortcut: settings.captureShortcut)
-        delayedCaptureWork?.cancel()
         updater?.stop()
         history?.close()
         settingsPanel?.close()
