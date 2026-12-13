@@ -140,7 +140,7 @@ final class Updater {
         self.autoDownload = autoDownload
         restoreStagedUpdate()
         scheduleTimerIfNeeded()
-        if autoCheck {
+        if autoCheck, state != .checking {
             work = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard let self, !Task.isCancelled else { return }
@@ -196,15 +196,17 @@ final class Updater {
         do {
             let release = try await fetchLatestRelease()
             let remote = VersionCompare.normalized(release.tagName)
+            guard remote.range(of: #"^[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil else {
+                throw UpdateError.invalidBundle
+            }
             guard VersionCompare.isNewer(remote, than: currentVersion) else {
                 clearStaging()
                 state = .upToDate
                 if userInitiated { onUpToDate?() }
                 return
             }
-            if let staged = stagedVersion(), staged == remote, stagedAppURL(version: remote) != nil {
-                state = .ready(remote)
-                scheduleInstall(for: remote)
+            if let staged = stagedVersion(), staged == remote, let app = stagedAppURL(version: remote) {
+                verifyStagedUpdate(app, version: remote)
                 return
             }
             guard let zip = release.assets.first(where: { $0.name == Self.zipName }),
@@ -237,9 +239,9 @@ final class Updater {
     private func downloadAndStage() async {
         guard let pending else { return }
         state = .downloading(pending.version)
+        let directory = stagingRoot.appendingPathComponent(pending.version, isDirectory: true)
         do {
             let fileManager = FileManager.default
-            let directory = stagingRoot.appendingPathComponent(pending.version, isDirectory: true)
             try? fileManager.removeItem(at: directory)
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
@@ -263,6 +265,7 @@ final class Updater {
                 }
                 try Self.verifyApp(extractDirectory.appendingPathComponent("SuperTools.app"), version: version)
             }.value
+            try Task.checkCancellation()
 
             let marker = try JSONEncoder().encode(StagingMarker(version: pending.version))
             try marker.write(to: directory.appendingPathComponent("ready.json"), options: .atomic)
@@ -270,6 +273,7 @@ final class Updater {
             state = .ready(pending.version)
             scheduleInstall(for: pending.version)
         } catch {
+            try? FileManager.default.removeItem(at: directory)
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             state = .failed(message)
         }
@@ -286,19 +290,20 @@ final class Updater {
         // Continuity: when the running app carries a real (non ad-hoc) signing
         // identity, the update must carry the same one, so a swapped or
         // re-signed build never reaches the install step.
-        if let current = signingAuthority(of: Bundle.main.bundlePath),
-           let next = signingAuthority(of: app.path),
-           current != next {
-            throw UpdateError.identityChanged
-        }
+        let current = runProcess("/usr/bin/codesign", ["-dv", "--verbose=2", Bundle.main.bundlePath])
+        let next = runProcess("/usr/bin/codesign", ["-dv", "--verbose=2", app.path])
+        guard current.status == 0, next.status == 0 else { throw UpdateError.signatureInvalid }
+        try verifyContinuity(current: current.output, next: next.output)
     }
 
-    /// The first `Authority=` line of a code signature, or nil for ad-hoc
-    /// signatures, which have no authority to compare.
-    private nonisolated static func signingAuthority(of path: String) -> String? {
-        let result = runProcess("/usr/bin/codesign", ["-dv", "--verbose=2", path])
-        guard !result.output.contains("Signature=adhoc") else { return nil }
-        return result.output.split(separator: "\n").first { $0.hasPrefix("Authority=") }.map(String.init)
+    nonisolated static func verifyContinuity(current: String, next: String) throws {
+        func authority(_ output: String) -> Substring? {
+            output.split(separator: "\n").first { $0.hasPrefix("Authority=") }?.dropFirst("Authority=".count)
+        }
+        if current.split(separator: "\n").contains("Signature=adhoc") { return }
+        guard let signer = authority(current), !signer.isEmpty,
+              !next.split(separator: "\n").contains("Signature=adhoc"),
+              authority(next) == signer else { throw UpdateError.identityChanged }
     }
 
     // MARK: - Install (automatic once a verified update is staged)
@@ -397,9 +402,25 @@ final class Updater {
             clearStaging()
             return
         }
-        if stagedAppURL(version: version) != nil {
-            state = .ready(version)
-            scheduleInstall(for: version)
+        if let app = stagedAppURL(version: version) { verifyStagedUpdate(app, version: version) }
+    }
+
+    // A ready marker may predate the signing continuity check.
+    private func verifyStagedUpdate(_ app: URL, version: String) {
+        state = .checking
+        work = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                try Self.verifyApp(app, version: version)
+            }.result
+            guard let self, !Task.isCancelled else { return }
+            switch result {
+            case .success:
+                self.state = .ready(version)
+                self.scheduleInstall(for: version)
+            case .failure(let error):
+                try? FileManager.default.removeItem(at: self.stagingRoot.appendingPathComponent(version))
+                self.state = .failed(error.localizedDescription)
+            }
         }
     }
 

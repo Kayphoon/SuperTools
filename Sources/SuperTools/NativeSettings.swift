@@ -2,7 +2,6 @@ import AppKit
 import Carbon
 import SuperCapture
 import SuperClipboard
-import Carbon
 
 struct NativeShortcut: Codable, Hashable {
     let keyCode: Int
@@ -72,6 +71,10 @@ struct NativeShortcut: Codable, Hashable {
         return String(utf16CodeUnits: characters, count: length).lowercased()
     }
 
+    var conflictsWithMenu: Bool {
+        menuModifiers == .command && ["q", ","].contains(keyEquivalent)
+    }
+
     var displayString: String {
         var parts = ""
         if modifiers & 4096 != 0 { parts += "⌃" }
@@ -107,10 +110,7 @@ struct NativeSettings: Codable, Equatable {
     /// Paste the selected history entry straight into the app the panel was opened
     /// from. Needs Accessibility; off by default so a fresh install asks nothing.
     var pasteOnSelect = false
-    /// Catch the capture shortcut with an event tap so an open menu (menu bar,
-    /// status item, context menu) stays on screen for the grab. Needs
-    /// Accessibility; standalone mode also enables the tap when already trusted.
-    /// This flag preserves explicit opt-in while permission is still pending.
+    /// Retained for older settings files and the hosted JSON protocol only.
     var keepMenusOpen = false
     /// Keep every hotkey working but stop drawing the status item. A menu bar app
     /// with no icon needs an escape hatch, so launching the app again asks the
@@ -120,6 +120,15 @@ struct NativeSettings: Codable, Equatable {
     /// automatically once no capture session is active.
     var autoCheckUpdates = true
     var autoDownloadUpdates = true
+
+    mutating func resolveMenuConflicts() {
+        if captureShortcut.conflictsWithMenu {
+            captureShortcut = historyShortcut == .capture ? .history : .capture
+        }
+        if historyShortcut.conflictsWithMenu {
+            historyShortcut = captureShortcut == .history ? .capture : .history
+        }
+    }
 
     func validate() throws {
         try captureShortcut.validate()
@@ -248,10 +257,12 @@ struct NativeResponse: Encodable {
 }
 
 enum NativeSettingsError: LocalizedError {
+    case reservedMenuShortcut
     case invalidRequest, invalidShortcut, duplicateShortcuts, duplicateActionKeys, lineTooLong, unavailable
 
     var errorDescription: String? {
         switch self {
+        case .reservedMenuShortcut: return "⌘Q 和 ⌘, 已用于退出和偏好设置，请换一组快捷键。"
         case .invalidRequest: return "设置请求无效。请使用正整数作为请求编号，并指定受支持的操作。"
         case .invalidShortcut: return "请使用 0 到 127 范围内的键码，并至少按住 ⌘、⌥ 或 ⌃ 中的一个键。仅支持 ⌘、⇧、⌥ 和 ⌃ 修饰键。"
         case .duplicateShortcuts: return "截图和剪贴板历史不能使用同一组快捷键。"

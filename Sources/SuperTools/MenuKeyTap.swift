@@ -17,10 +17,8 @@ import SuperCapture
 ///
 /// An active tap needs the Accessibility permission. Per the app's
 /// on-demand permission rule the tap never asks for it: it is installed only
-/// when the user has turned the setting on *and* the permission is already
-/// granted, and it re-checks every few seconds so a grant made later takes
-/// effect without a relaunch. The Carbon hot key stays registered as the
-/// primary path either way.
+/// in standalone mode with permission already granted. It rechecks for
+/// revocation while running. Carbon stays registered as the primary path.
 @MainActor
 final class MenuKeyTap {
     var onCapture: (() -> Void)?

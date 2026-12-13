@@ -51,16 +51,13 @@ struct SettingsAndMenuTests {
         #expect(menu.items.map(\.title) == titles)
     }
 
-    @Test @MainActor func menuTapActivatesAutomaticallyOrWaitsForAnExplicitGrant() {
+    @Test @MainActor func menuTapRequiresRegisteredKeysAndTrust() {
         #expect(CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: true,
-                                                         requested: false, isTrusted: true))
+                                                         isTrusted: true))
         #expect(!CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: true,
-                                                          requested: false, isTrusted: false))
-        // The enabled tap still waits for macOS trust before installing.
-        #expect(CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: true,
-                                                         requested: true, isTrusted: false))
+                                                          isTrusted: false))
         #expect(!CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: false,
-                                                          requested: true, isTrusted: true))
+                                                          isTrusted: true))
     }
 
     @Test @MainActor func hostedModeLeavesTheTapOffWithoutCheckingTrust() {
@@ -70,10 +67,49 @@ struct SettingsAndMenuTests {
         }
 
         let defaults = CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: true, hotKeysRegistered: false,
-                                                                requested: false, isTrusted: trustLookup())
+                                                                isTrusted: trustLookup())
         let requested = CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: true, hotKeysRegistered: true,
-                                                                 requested: true, isTrusted: trustLookup())
+                                                                 isTrusted: trustLookup())
         #expect(!defaults)
         #expect(!requested)
+    }
+
+    @Test @MainActor func reservedShortcutsPreserveOtherSettings() throws {
+        for key in ["q", ","] {
+            let reserved = try #require((0...50).map { NativeShortcut(keyCode: $0, modifierFlags: .command) }
+                .first { $0.keyEquivalent == key })
+            var loaded = NativeSettings(captureShortcut: reserved, historyShortcut: .capture, hideMenuBarIcon: true)
+            loaded.resolveMenuConflicts()
+            #expect(loaded.captureShortcut == .history)
+            #expect(loaded.historyShortcut == .capture)
+            #expect(loaded.hideMenuBarIcon)
+            #expect(!NativeShortcut(keyCode: reserved.keyCode, modifierFlags: [.command, .shift]).conflictsWithMenu)
+        }
+    }
+
+    @Test func signingContinuityRejectsMissingOrChangedLeaf() throws {
+        let signed = "Authority=SuperTools\nAuthority=Root"
+        try Updater.verifyContinuity(current: signed, next: "Authority=SuperTools\nAuthority=New Root")
+        try Updater.verifyContinuity(current: "Signature=adhoc", next: signed)
+        for next in ["", "Signature=adhoc", "Authority=", "Authority=Other\nAuthority=SuperTools"] {
+            #expect(throws: UpdateError.self) { try Updater.verifyContinuity(current: signed, next: next) }
+        }
+        #expect(throws: UpdateError.self) { try Updater.verifyContinuity(current: "", next: signed) }
+    }
+
+    @Test @MainActor func staleReadyMarkerCannotBypassVerification() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let staged = root.appendingPathComponent("2.0.0")
+        defer { try? files.removeItem(at: root) }
+        try files.createDirectory(at: staged.appendingPathComponent("extracted/SuperTools.app"), withIntermediateDirectories: true)
+        try Data().write(to: staged.appendingPathComponent("ready.json"))
+        let updater = Updater(currentVersion: "1.0.0", stagingRoot: root)
+        defer { updater.stop() }
+        updater.installGate = { Issue.record("未通过校验的暂存包不能进入安装阶段"); return false }
+        updater.start(autoCheck: false, autoDownload: false)
+        for _ in 0..<100 where updater.state == .checking { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(updater.state == .failed(UpdateError.invalidBundle.localizedDescription))
+        #expect(!files.fileExists(atPath: staged.path))
     }
 }

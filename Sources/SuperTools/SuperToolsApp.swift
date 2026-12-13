@@ -92,6 +92,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let hasPersistedSettings = FileManager.default.fileExists(atPath: settingsStore.fileURL.path)
             if hasPersistedSettings, let loaded = try? settingsStore.load() {
                 settings = loaded
+                if !isHosted { settings.resolveMenuConflicts() }
             }
             let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
                                                      appropriateFor: nil, create: false)
@@ -212,15 +213,13 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func refreshMenuKeyTap() {
         let enabled = Self.shouldEnableMenuKeyTap(isHosted: isHosted, hotKeysRegistered: hotKeysRegistered,
-                                                  requested: settings.keepMenusOpen, isTrusted: PasteSynthesizer.isTrusted)
+                                                  isTrusted: PasteSynthesizer.isTrusted)
         menuKeyTap.update(enabled: enabled, shortcut: settings.captureShortcut)
     }
 
-    static func shouldEnableMenuKeyTap(isHosted: Bool, hotKeysRegistered: Bool, requested: Bool,
+    static func shouldEnableMenuKeyTap(isHosted: Bool, hotKeysRegistered: Bool,
                                        isTrusted: @autoclosure () -> Bool) -> Bool {
-        // MenuKeyTap itself checks trust before installing and keeps polling
-        // when the user explicitly requested the feature and a grant is pending.
-        !isHosted && hotKeysRegistered && (requested || isTrusted())
+        !isHosted && hotKeysRegistered && isTrusted()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -232,7 +231,10 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func applySettings(_ configuration: NativeSettings) throws {
         guard let store else { throw NativeSettingsError.unavailable }
         try configuration.validate()
-        let menuTapTurnedOn = configuration.keepMenusOpen && !settings.keepMenusOpen
+        if !isHosted, configuration.captureShortcut.conflictsWithMenu || configuration.historyShortcut.conflictsWithMenu {
+            throw NativeSettingsError.reservedMenuShortcut
+        }
+        let enablingPaste = configuration.pasteOnSelect && !settings.pasteOnSelect
         try keys.configure(capture: configuration.captureShortcut, history: configuration.historyShortcut) {
             try store.setLimit(configuration.clipboardHistoryLimit)
             try store.setImagePersistenceEnabled(configuration.imagePersistenceEnabled)
@@ -247,11 +249,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         try settingsStore?.save(settings)
         // Turning auto-paste on is the moment to ask: the user just expressed intent,
         // and the prompt is what puts the app into the Accessibility list at all.
-        if settings.pasteOnSelect, !PasteSynthesizer.isTrusted {
-            PasteSynthesizer.requestPermission()
-            PasteSynthesizer.openAccessibilitySettings()
-        } else if menuTapTurnedOn, !isHosted, !PasteSynthesizer.isTrusted {
-            // Same moment for the menu tap: the user just turned it on.
+        if enablingPaste, !PasteSynthesizer.isTrusted {
             PasteSynthesizer.requestPermission()
             PasteSynthesizer.openAccessibilitySettings()
         }

@@ -70,7 +70,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private static let card = dynamicColor(light: srgb(0xFDFCF9), dark: srgb(0x2C2921))
     /// Warm hairline (yellow-brown undertone gray, per Kami).
     private static let hairline = dynamicColor(light: srgb(0xDCD6C6), dark: srgb(0x443F34))
-    private static let accent = dynamicColor(light: srgb(0xC96442), dark: srgb(0xDF7B58))
+    private static let accent = srgb(0xC96442)
     private static let accentForeground = srgb(0x171510)
     /// Keycap fill.
     private static let keycap = dynamicColor(light: srgb(0xEFECDF), dark: srgb(0x3A362B))
@@ -188,7 +188,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private let recordTextKeyButton = NSButton(title: "录制", target: nil, action: nil)
     private let menuBarSwitch = NSSwitch()
     private let pasteSwitch = NSSwitch()
-    private let keepMenusSwitch = NSSwitch()
+    private let menuPermission = NSTextField(labelWithString: "")
     private let autoCheckSwitch = NSSwitch()
     private let autoDownloadSwitch = NSSwitch()
     private let persistenceSwitch = NSSwitch()
@@ -538,14 +538,12 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     }
 
     private func buildShortcutCards() -> [NSView] {
-        keepMenusSwitch.target = self
-        keepMenusSwitch.action = #selector(toggleKeepMenusOpen)
         let global = card(rows: [
             keyRow(label: "截图", footnote: nil, value: captureValueLabel,
                    button: recordCaptureButton, action: #selector(recordCaptureShortcut)),
             row(label: "截图时保留打开的菜单",
-                footnote: "独立运行且已获辅助功能权限时，截图会自动保留打开的菜单。尚未授权时，可打开此开关前往系统设置。",
-                control: keepMenusSwitch),
+                footnote: "独立运行且已获辅助功能权限时自动启用。",
+                control: keycap(menuPermission)),
             keyRow(label: "剪贴板历史", footnote: nil, value: historyValueLabel,
                    button: recordHistoryButton, action: #selector(recordHistoryShortcut))
         ])
@@ -782,9 +780,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     }
 
     func refreshMenuPermission() {
-        let trusted = !isHosted && PasteSynthesizer.isTrusted
-        keepMenusSwitch.state = !isHosted && (trusted || settings.keepMenusOpen) ? .on : .off
-        keepMenusSwitch.isEnabled = !isHosted && !trusted
+        menuPermission.stringValue = isHosted ? "由宿主管理" : (PasteSynthesizer.isTrusted ? "已授权" : "未授权")
     }
 
     /// The storage row reads the store live; it refreshes with every
@@ -825,13 +821,6 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         var updated = settings
         updated.pasteOnSelect = (pasteSwitch.state == .on)
         applyUpdatedSettings(updated, message: updated.pasteOnSelect ? "选中历史后将直接粘贴" : "")
-    }
-
-    @objc private func toggleKeepMenusOpen() {
-        stopRecording()
-        var updated = settings
-        updated.keepMenusOpen = (keepMenusSwitch.state == .on)
-        applyUpdatedSettings(updated, message: updated.keepMenusOpen ? "请在系统设置中授予辅助功能权限。" : "")
     }
 
     @objc private func togglePersistence() {
