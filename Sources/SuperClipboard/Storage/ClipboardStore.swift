@@ -24,6 +24,10 @@ public enum ClipboardLimits {
     public static let range = 20...1000
     public static let defaultLimit = 200
 
+    static func allowsImage(width: Int, height: Int, maxHeight: Int = 16_384) -> Bool {
+        width > 0 && height > 0 && width <= 16_384 && height <= maxHeight && width * height <= 64_000_000
+    }
+
     public static func clamped(_ value: Int) -> Int {
         min(max(value, range.lowerBound), range.upperBound)
     }

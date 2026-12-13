@@ -606,7 +606,12 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
             defer { if sequence == ocrSequence { ocrTask = nil } }
             var id: String?
             if let copy {
-                switch await copy.value {
+                let result = await copy.value
+                guard !Task.isCancelled else { return }
+                switch result {
+                case .success(nil):
+                    announce("图片已复制，未加入历史")
+                    return
                 case .success(let copied):
                     id = copied
                     announce("图片已复制")
@@ -679,10 +684,10 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
         do { try store?.clear(); history?.reload() } catch { show(error) }
     }
 
-    private func announce(_ text: String) {
+    private func announce(_ text: String, isError: Bool = false) {
         guard let button = statusItem?.button else { return }
         button.toolTip = text
-        notice.show(text)
+        notice.show(text, isError: isError)
         NSAccessibility.post(element: button, notification: .announcementRequested,
                              userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
@@ -696,7 +701,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate {
     /// the failure.
     private func show(_ error: Error) {
         Diagnostics.log("error: \(error.localizedDescription)")
-        announce(error.localizedDescription)
+        announce(error.localizedDescription, isError: true)
     }
 
     @objc private func quit() { NSApp.terminate(nil) }

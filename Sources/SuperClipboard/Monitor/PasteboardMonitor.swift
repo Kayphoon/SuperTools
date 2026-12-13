@@ -99,16 +99,27 @@ public final class PasteboardMonitor {
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 16_384, height <= 16_384,
-              width * height <= 64_000_000,
+              ClipboardLimits.allowsImage(width: width, height: height),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
         // An external PNG is already the exact bytes the disk cache would write.
         return try? ClipboardStore.prepare(image, png: isPNG ? data : nil)
     }
 
+    private typealias ImageCopy = (png: Data, history: ClipboardStore.PreparedImage?)
+
+    private nonisolated static func prepareCopy(_ image: CGImage) throws -> ImageCopy {
+        // ScrollCaptureController can produce taller images than history accepts.
+        guard ClipboardLimits.allowsImage(width: image.width, height: image.height, maxHeight: 24_000) else {
+            throw ClipboardError.captureTooLarge
+        }
+        let png = try ImageDiskCache.pngData(image)
+        return (png, try? ClipboardStore.prepare(image, png: png))
+    }
+
+    /// Returns the history ID, or nil when the PNG was copied without a history entry.
     @discardableResult
     public func copyImage(_ image: CGImage) throws -> String? {
-        try copyPrepared(ClipboardStore.prepare(image, encodePNG: true))
+        try copyPrepared(Self.prepareCopy(image))
     }
 
     /// Same as `copyImage`, but the PNG encode, pixel hash and thumbnail — the
@@ -116,17 +127,21 @@ public final class PasteboardMonitor {
     @discardableResult
     public func copyImageInBackground(_ image: CGImage) async throws -> String? {
         let prepared = try await Task.detached(priority: .userInitiated) {
-            try ClipboardStore.prepare(image, encodePNG: true)
+            try Self.prepareCopy(image)
         }.value
         return try copyPrepared(prepared)
     }
 
-    private func copyPrepared(_ prepared: ClipboardStore.PreparedImage) throws -> String? {
-        guard let data = prepared.png else { throw ClipboardError.encodingFailed }
-        pasteboard.clearContents()
-        guard pasteboard.setData(data, forType: .png) else { throw ClipboardError.pasteboardWriteFailed }
-        lastChange = pasteboard.changeCount
-        return try store.recordImage(prepared, source: Bundle.main.bundleIdentifier)
+    private func copyPrepared(_ copy: ImageCopy) throws -> String? {
+        let change = pasteboard.clearContents()
+        guard pasteboard.setData(copy.png, forType: .png), pasteboard.changeCount == change else {
+            throw ClipboardError.pasteboardWriteFailed
+        }
+        lastChange = change
+        // A cache failure after the write has the same user-visible outcome as
+        // skipping history for a tall capture. Report it once via the nil ID.
+        guard let history = copy.history else { return nil }
+        return try? store.recordImage(history, source: Bundle.main.bundleIdentifier)
     }
 
     public func copyText(_ text: String) throws {

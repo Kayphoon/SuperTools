@@ -6,7 +6,7 @@ final class CopyNotice {
     private var panel: NSPanel?
     private var dismiss: DispatchWorkItem?
 
-    func show(_ text: String) {
+    func show(_ text: String, isError: Bool) {
         close()
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
                 ?? NSScreen.main else { return }
@@ -18,10 +18,11 @@ final class CopyNotice {
         row.spacing = 8
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        if let symbol = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil) {
+        let symbolName = isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+        if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
             let icon = NSImageView(image: symbol)
             icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-            icon.contentTintColor = .controlAccentColor
+            icon.contentTintColor = isError ? .systemOrange : .controlAccentColor
             icon.setContentHuggingPriority(.required, for: .horizontal)
             row.addArrangedSubview(icon)
         }
@@ -30,6 +31,8 @@ final class CopyNotice {
         label.font = .systemFont(ofSize: 13.5, weight: .medium)
         label.textColor = .labelColor
         label.alignment = .center
+        label.preferredMaxLayoutWidth = 310
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
         label.maximumNumberOfLines = 2
         row.addArrangedSubview(label)
 

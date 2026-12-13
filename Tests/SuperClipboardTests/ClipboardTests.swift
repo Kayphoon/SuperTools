@@ -222,6 +222,74 @@ struct ClipboardTests {
         #expect(try Data(contentsOf: cached) == data)
     }
 
+    @MainActor
+    @Test(arguments: [16_384, 16_385, 24_000], [false, true])
+    func testScrollCopyReplacesOldContentBeyondHistoryLimit(height: Int, persist: Bool) async throws {
+        let directory = temporaryDirectory()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer {
+            pasteboard.releaseGlobally()
+            cleanup(directory)
+        }
+        let store = try ClipboardStore(directory: directory)
+        try store.setImagePersistenceEnabled(persist)
+        try #require(pasteboard.setString("previous copy", forType: .string))
+        let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
+        let source = try image(3, width: 40, height: height)
+        let id = try await monitor.copyImageInBackground(source)
+        #expect(pasteboard.string(forType: .string) == nil)
+        let data = try #require(pasteboard.data(forType: .png))
+        let decoded = try #require(NSBitmapImageRep(data: data))
+        #expect(decoded.pixelsWide == source.width)
+        #expect(decoded.pixelsHigh == height)
+        #expect(data == (try ImageDiskCache.pngData(source)))
+        monitor.poll()
+        await monitor.drain()
+        #expect((id != nil) == (height <= 16_384))
+        #expect(store.entries.map(\.id) == [id].compactMap { $0 })
+        #expect(store.storageUsage().savedImageFiles == (persist && height <= 16_384 ? 1 : 0))
+    }
+
+    @MainActor
+    @Test func testCopyRejectsImagesBeyondScrollBudgetBeforeClearingClipboard() async throws {
+        let directory = temporaryDirectory()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer {
+            pasteboard.releaseGlobally()
+            cleanup(directory)
+        }
+        let store = try ClipboardStore(directory: directory)
+        try #require(pasteboard.setString("previous copy", forType: .string))
+        let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
+        let source = try image(width: 40, height: 24_001)
+        await #expect(throws: ClipboardError.captureTooLarge) {
+            try await monitor.copyImageInBackground(source)
+        }
+        #expect(pasteboard.string(forType: .string) == "previous copy")
+        #expect(store.entries.isEmpty)
+    }
+
+    @MainActor
+    @Test func testCacheFailureAfterCopyLeavesNewPNGWithoutHistoryID() throws {
+        let directory = temporaryDirectory()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer {
+            pasteboard.releaseGlobally()
+            cleanup(directory)
+        }
+        let store = try ClipboardStore(directory: directory)
+        try store.setImagePersistenceEnabled(true)
+        // Block the cache path with a regular file so saving the original fails.
+        try FileManager.default.removeItem(at: directory)
+        try Data().write(to: directory)
+        let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
+        let source = try image(7)
+        let id = try monitor.copyImage(source)
+        #expect(id == nil)
+        #expect(pasteboard.data(forType: .png) == (try ImageDiskCache.pngData(source)))
+        #expect(store.entries.isEmpty)
+    }
+
     @Test func testMonitorArchivesOrdinaryExternalTextAndMovesDuplicatesToFront() async throws {
         try await MainActor.run {
             let directory = temporaryDirectory()

@@ -4,9 +4,10 @@ import ImageIO
 import UniformTypeIdentifiers
 
 public enum ClipboardError: LocalizedError {
-    case imageTooLarge, encodingFailed, originalNotSaved, missingEntry, invalidCache, pasteboardWriteFailed
+    case captureTooLarge, imageTooLarge, encodingFailed, originalNotSaved, missingEntry, invalidCache, pasteboardWriteFailed
     public var errorDescription: String? {
         switch self {
+        case .captureTooLarge: return "截图过大，未复制到剪贴板。"
         case .imageTooLarge: return "图片过大，未加入图片历史。"
         case .encodingFailed: return "无法编码图片。"
         case .originalNotSaved: return "此图片仅保留缩略图。开启图片历史后，新复制的原图才会存入缓存。"
@@ -25,8 +26,8 @@ public final class ImageDiskCache {
     public init(directory: URL) { self.directory = directory }
 
     nonisolated static func hash(_ image: CGImage) throws -> String {
-        guard image.width > 0, image.height > 0, image.width <= 16_384, image.height <= 16_384,
-              image.width * image.height <= 64_000_000, let data = image.dataProvider?.data else {
+        guard ClipboardLimits.allowsImage(width: image.width, height: image.height),
+              let data = image.dataProvider?.data else {
             throw ClipboardError.imageTooLarge
         }
         var hasher = SHA256()
