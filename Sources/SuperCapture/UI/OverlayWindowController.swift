@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 private final class CapturePanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -8,6 +9,10 @@ private final class CapturePanel: NSPanel {
 @MainActor
 public final class OverlayWindowController {
     enum Tool { case selection, rectangle, mosaic }
+    struct SelectionSnapshot {
+        let selection: CGRect
+        let annotations: [CaptureAnnotation]
+    }
     private enum Gesture {
         case create(CGPoint), move(CGPoint, CGRect), resize(ResizeHandle, CGRect), annotate(CGPoint)
     }
@@ -18,20 +23,25 @@ public final class OverlayWindowController {
     private var screenObserver: NSObjectProtocol?
     private var keyMonitor: Any?
     private var gesture: Gesture?
-    private var annotations: [CaptureAnnotation] = []
+    private(set) var annotations: [CaptureAnnotation] = []
     private var pendingAnnotation: CaptureAnnotation?
+    private var undoSnapshots: [SelectionSnapshot] = []
+    private static let maxUndoSnapshots = 20
     private var scrollCapture: ScrollCaptureController?
+    /// Testability seam: defaults to starting a real `ScrollCaptureController`.
+    var scrollSessionStarter: ((CGRect, CGRect) -> ScrollCaptureController?)?
     /// True while any capture UI is on screen — the selection overlay or a
     /// scroll session. The updater consults this before replacing the app,
     /// so an automatic install never kills an in-progress capture.
     public var isCaptureActive: Bool { isPresented || scrollCapture != nil }
     private let sessionKeys = SessionHotKeys()
     private var generation = 0
-    private var isPresented = false
+    private(set) var isPresented = false
     private let grabber = ScreenGrabber()
-    static let colors: [NSColor] = [.systemRed, .systemYellow, .systemBlue]
-    static let colorNames = ["红", "黄", "蓝"]
+    static let colors: [NSColor] = CapturePalette.annotationColors
+    static let colorNames = CapturePalette.annotationColorNames
     static let widths: [CGFloat] = [2, 4, 6]
+    static let widthNames = ["细", "中", "粗"]
     private var colors: [NSColor] { Self.colors }
     private var widths: [CGFloat] { Self.widths }
     var selection = CGRect.null
@@ -41,49 +51,121 @@ public final class OverlayWindowController {
     /// The window a click would select right now: the one under the pointer
     /// while nothing is selected. `.null` when there is none.
     private(set) var hoverWindow = CGRect.null
-    var tool: Tool = .selection
+    /// Incremented whenever a click selects a whole window, so the canvas can
+    /// play a crisp shutter-confirmation scale pulse.
+    private(set) var windowClickPulseID = 0
+    /// Armed when the user tries to start scroll capture while annotations exist.
+    /// A second press enters scroll capture intentionally; any other action clears it.
+    private(set) var scrollCaptureWarningPending = false
+    var tool: Tool = .selection {
+        didSet {
+            if tool != oldValue { scrollCaptureWarningPending = false }
+        }
+    }
     /// The rectangle colour and line width carry over between captures and
     /// launches: re-picking them on every screenshot was the main complaint.
-    var colorIndex = OverlayWindowController.storedIndex(OverlayWindowController.colorKey) {
-        didSet { UserDefaults.standard.set(colorIndex, forKey: Self.colorKey) }
+    var colorIndex = OverlayWindowController.storedIndex(
+        OverlayWindowController.colorKey,
+        upperBound: OverlayWindowController.colors.count - 1
+    ) {
+        didSet {
+            let clamped = Self.clampedColorIndex(colorIndex)
+            if colorIndex != clamped {
+                colorIndex = clamped
+                return
+            }
+            scrollCaptureWarningPending = false
+            UserDefaults.standard.set(colorIndex, forKey: Self.colorKey)
+        }
     }
-    var widthIndex = OverlayWindowController.storedIndex(OverlayWindowController.widthKey) {
-        didSet { UserDefaults.standard.set(widthIndex, forKey: Self.widthKey) }
+    var widthIndex = OverlayWindowController.storedIndex(
+        OverlayWindowController.widthKey,
+        upperBound: OverlayWindowController.widths.count - 1
+    ) {
+        didSet {
+            let clamped = Self.clampedWidthIndex(widthIndex)
+            if widthIndex != clamped {
+                widthIndex = clamped
+                return
+            }
+            scrollCaptureWarningPending = false
+            UserDefaults.standard.set(widthIndex, forKey: Self.widthKey)
+        }
     }
-    private static let colorKey = "capture.rectangleColorIndex"
-    private static let widthKey = "capture.rectangleWidthIndex"
+    static let colorKey = "capture.rectangleColorIndex"
+    static let widthKey = "capture.rectangleWidthIndex"
 
-    private static func storedIndex(_ key: String) -> Int {
-        min(max(UserDefaults.standard.integer(forKey: key), 0), 2)
+    static func clampedColorIndex(_ value: Int) -> Int {
+        min(max(value, 0), colors.count - 1)
     }
+
+    static func clampedWidthIndex(_ value: Int) -> Int {
+        min(max(value, 0), widths.count - 1)
+    }
+
+    static func storedIndex(_ key: String, upperBound: Int, defaults: UserDefaults = .standard) -> Int {
+        min(max(defaults.integer(forKey: key), 0), max(0, upperBound))
+    }
+
     /// Confirmation keys, configured by the host and read only while the overlay
     /// owns the keyboard. Defaults: Return copies the image, Space copies OCR text.
     public var imageKey = ActionKey.imageDefault
     public var textKey = ActionKey.textDefault
     var isDragging: Bool { gesture != nil }
+    var isMovingSelection: Bool {
+        if case .move = gesture { return true }
+        return false
+    }
+    var activeResizeHandle: ResizeHandle? {
+        if case .resize(let handle, _) = gesture { return handle }
+        return nil
+    }
     var visibleAnnotations: [CaptureAnnotation] { annotations + (pendingAnnotation.map { [$0] } ?? []) }
-    var statusText: String {
+    var canUndo: Bool { !annotations.isEmpty || !undoSnapshots.isEmpty }
+    var hasRestorableSelection: Bool { selection.isNull && !undoSnapshots.isEmpty }
+    var hasMosaicAnnotation: Bool { annotations.contains { $0.kind == .mosaic } }
+    var scrollCaptureWarningText: String? {
+        guard scrollCaptureWarningPending else { return nil }
+        if hasMosaicAnnotation {
+            return "已有马赛克等标注不会带入长截图，再按 L 或点「长截」确认进入"
+        }
+        return "已有 \(annotations.count) 处标注不会带入长截图，再按 L 或点「长截」确认进入"
+    }
+
+    var preSelectionHintText: String {
         if isPresented && frames.isEmpty { return "正在读取屏幕 · Esc 取消" }
-        let toolName: String
-        switch tool {
-        case .selection: toolName = "选区"
-        case .rectangle: toolName = "矩形"
-        case .mosaic: toolName = "马赛克"
+        if hasRestorableSelection { return "单击选窗口 · 拖动框选 · ⌘Z 恢复上次选区" }
+        return hoverWindow.isNull ? "拖动框选 · Esc 取消" : "单击选取窗口 · 拖动框选"
+    }
+
+    func selectionScale(for displayFrame: CGRect) -> CGFloat {
+        if let frame = frames.first(where: { $0.frame == displayFrame }), frame.frame.width > 0 {
+            return CGFloat(frame.image.width) / frame.frame.width
         }
-        // Colour and width only style rectangles; listing them under the
-        // selection or mosaic tool suggested they applied there too.
-        let style = tool == .rectangle
-            ? " · \(Self.colorNames[colorIndex]) · \(Int(widths[widthIndex])) pt" : ""
-        if selection.isNull {
-            return hoverWindow.isNull ? "拖动框选 · Esc 取消" : "单击选取窗口 · 拖动框选 · Esc 取消"
-        }
-        return "\(Int(selection.width)) × \(Int(selection.height)) · \(toolName)\(style) · \(imageKey.displayString) 复制 · \(textKey.displayString) 取字 · L 长截图 · Esc 取消"
+        return NSScreen.screens.first(where: { $0.frame == displayFrame })?.backingScaleFactor ?? 2
+    }
+
+    func sizeBadgeText(for displayFrame: CGRect) -> String {
+        let width = max(1, Int(round(selection.width)))
+        let height = max(1, Int(round(selection.height)))
+        let scale = selectionScale(for: displayFrame)
+        let rounded = Int(round(scale))
+        let scaleLabel = abs(scale - CGFloat(rounded)) < 0.05 ? "\(rounded)×" : String(format: "%.1f×", scale)
+        return "\(width) × \(height) · \(scaleLabel)"
     }
 
     public var onCapture: ((CGImage, Bool) -> Void)?
+    /// Called when the user triggers Save (`⌘S` or the toolbar "保存" button).
+    /// When unset, the overlay falls back to a local PNG `NSSavePanel`.
+    public var onSave: ((CGImage) -> Void)?
     public var onError: ((Error) -> Void)?
 
-    public init() {
+    public convenience init() {
+        self.init(prepareUI: true)
+    }
+
+    init(prepareUI: Bool) {
+        guard prepareUI else { return }
         preparePanels()
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -115,6 +197,22 @@ public final class OverlayWindowController {
         }
     }
 
+    /// Seeds frozen display frames and marks the overlay presented without touching
+    /// live displays or panels — used by deterministic unit tests and offscreen renders.
+    func seedForTesting(frames: [DisplayFrame], windowTargets: [CGRect] = [], selection: CGRect = .null) {
+        self.frames = frames
+        self.windowTargets = windowTargets
+        self.selection = selection
+        self.annotations.removeAll()
+        self.pendingAnnotation = nil
+        self.undoSnapshots.removeAll()
+        self.scrollCaptureWarningPending = false
+        self.gesture = nil
+        self.hoverWindow = .null
+        self.tool = .selection
+        self.isPresented = true
+    }
+
     public func present() {
         Diagnostics.log("overlay: present() captureTaskNil=\(captureTask == nil) isPresented=\(isPresented) panels=\(panels.count)")
         guard captureTask == nil, !isPresented else {
@@ -134,6 +232,8 @@ public final class OverlayWindowController {
         hoverWindow = .null
         windowTargets = []
         annotations.removeAll()
+        undoSnapshots.removeAll()
+        scrollCaptureWarningPending = false
         tool = .selection
         isPresented = true
         // Capture before anything is shown or activated. Taking focus first makes the
@@ -245,12 +345,14 @@ public final class OverlayWindowController {
         if textKey.keyCode == 76 { keys.append((.confirmText, 36, textKey.modifiers)) }
         if imageKey.keyCode == 36 { keys.append((.confirmImage, 76, imageKey.modifiers)) }
         if imageKey.keyCode == 76 { keys.append((.confirmImage, 36, imageKey.modifiers)) }
+        keys.append((.save, 1, 256)) // Command+S saves the capture as PNG
         sessionKeys.onAction = { [weak self] action in
             guard let self else { return }
             if let scrollCapture {
                 switch action {
                 case .escape: scrollCapture.cancel()
                 case .confirmImage, .confirmText: scrollCapture.finish()
+                case .save: scrollCapture.save()
                 }
                 return
             }
@@ -258,6 +360,7 @@ public final class OverlayWindowController {
             case .escape: cancel()
             case .confirmImage: confirm(textOnly: false)
             case .confirmText: confirm(textOnly: true)
+            case .save: save()
             }
         }
         sessionKeys.start(keys: keys)
@@ -317,6 +420,7 @@ public final class OverlayWindowController {
 
     func begin(at point: CGPoint) {
         guard isPresented, !frames.isEmpty else { return }
+        scrollCaptureWarningPending = false
         if tool != .selection, selection.contains(point), annotations.count < 200 {
             gesture = .annotate(point)
         } else if !selection.isNull,
@@ -328,6 +432,9 @@ public final class OverlayWindowController {
         } else if selection.contains(point) {
             gesture = .move(point, selection)
         } else {
+            if !selection.isNull {
+                pushUndoSnapshot()
+            }
             annotations.removeAll()
             selection = .null
             // A press outside an existing selection may become a click on a
@@ -336,6 +443,13 @@ public final class OverlayWindowController {
             gesture = .create(point)
         }
         refresh()
+    }
+
+    private func pushUndoSnapshot() {
+        undoSnapshots.append(SelectionSnapshot(selection: selection, annotations: annotations))
+        if undoSnapshots.count > Self.maxUndoSnapshots {
+            undoSnapshots.removeFirst(undoSnapshots.count - Self.maxUndoSnapshots)
+        }
     }
 
     func drag(to point: CGPoint) {
@@ -376,6 +490,7 @@ public final class OverlayWindowController {
         if let clickStart, selection.isNull,
            let window = WindowTargets.window(at: clickStart, in: windowTargets) {
             selection = window
+            windowClickPulseID += 1
             Diagnostics.log("overlay: click selected window \(window)")
         }
         if selection.width < 1 || selection.height < 1 { selection = .null }
@@ -386,43 +501,69 @@ public final class OverlayWindowController {
 
     func nudge(dx: CGFloat, dy: CGFloat, fast: Bool) {
         guard !selection.isNull else { return }
+        scrollCaptureWarningPending = false
         let step: CGFloat = fast ? 10 : 1
         selection = SelectionGeometry.moved(selection, by: CGSize(width: dx * step, height: dy * step), within: desktop)
         refresh()
     }
 
     func undo() {
-        if !annotations.isEmpty { annotations.removeLast() }
+        scrollCaptureWarningPending = false
+        if !annotations.isEmpty {
+            annotations.removeLast()
+        } else if let snapshot = undoSnapshots.popLast() {
+            selection = snapshot.selection
+            annotations = snapshot.annotations
+            hoverWindow = .null
+        }
         refresh()
     }
 
     /// Hands the current selection to a manual scroll-capture session.
     ///
-    /// The dim panels order out so wheel events reach the window underneath;
-    /// the session shows only a mouse-transparent frame plus a small control
-    /// bar. Finishing delivers the stitched image through the normal
-    /// `onCapture` path (image only — annotations do not apply to a region
-    /// whose content moves).
-    func beginScrollCapture() {
+    /// If the user has already drawn annotations (such as mosaic redactions),
+    /// the first press arms an explicit warning instead of silently dropping
+    /// them; a second press enters scroll capture intentionally.
+    @discardableResult
+    func beginScrollCapture() -> Bool {
         guard isPresented, !frames.isEmpty, gesture == nil, scrollCapture == nil,
-              !selection.isNull, selection.width >= 40, selection.height >= 40 else { return }
+              !selection.isNull, selection.width >= 40, selection.height >= 40 else { return false }
         guard let display = frames.first(where: { $0.frame.contains(selection) }) else {
             onError?(CaptureError.scrollNeedsSingleDisplay)
-            return
+            return false
         }
-        let session = ScrollCaptureController(selection: selection, displayFrame: display.frame)
-        session.onFinish = { [weak self] image in
-            guard let self else { return }
-            scrollCapture = nil
-            cancel()
-            onCapture?(image, false)
+        if !annotations.isEmpty && !scrollCaptureWarningPending {
+            scrollCaptureWarningPending = true
+            refresh()
+            return false
         }
-        session.onCancel = { [weak self] in
-            guard let self else { return }
-            scrollCapture = nil
-            cancel()
+        scrollCaptureWarningPending = false
+        let session: ScrollCaptureController?
+        if let starter = scrollSessionStarter {
+            session = starter(selection, display.frame)
+        } else {
+            session = ScrollCaptureController(selection: selection, displayFrame: display.frame)
         }
-        scrollCapture = session
+        if let session {
+            session.onFinish = { [weak self] image in
+                guard let self else { return }
+                scrollCapture = nil
+                cancel()
+                onCapture?(image, false)
+            }
+            session.onSave = { [weak self] image in
+                guard let self else { return }
+                scrollCapture = nil
+                cancel()
+                self.deliverSavedImage(image)
+            }
+            session.onCancel = { [weak self] in
+                guard let self else { return }
+                scrollCapture = nil
+                cancel()
+            }
+            scrollCapture = session
+        }
         // The session grabs its own frames; the frozen full-display frames are
         // tens of megabytes per Retina screen and nothing reads them again.
         for panel in panels {
@@ -430,17 +571,62 @@ public final class OverlayWindowController {
             (panel.contentView as? CanvasView)?.image = nil
         }
         frames.removeAll()
-        session.start()
+        session?.start()
+        return true
     }
 
     func confirm(textOnly: Bool) {
         guard isPresented, !frames.isEmpty, gesture == nil else { return }
+        scrollCaptureWarningPending = false
         do {
             let image = try AnnotationRenderer.render(frames: frames, selection: selection, annotations: annotations)
             cancel()
             onCapture?(image, textOnly)
         } catch {
             onError?(error)
+        }
+    }
+
+    func save() {
+        guard isPresented, !frames.isEmpty, gesture == nil, !selection.isNull else { return }
+        scrollCaptureWarningPending = false
+        do {
+            let image = try AnnotationRenderer.render(frames: frames, selection: selection, annotations: annotations)
+            cancel()
+            deliverSavedImage(image)
+        } catch {
+            onError?(error)
+        }
+    }
+
+    private func deliverSavedImage(_ image: CGImage) {
+        if let onSave {
+            onSave(image)
+        } else {
+            Self.presentDefaultSavePanel(for: image, onError: onError)
+        }
+    }
+
+    private static func presentDefaultSavePanel(for image: CGImage, onError: ((Error) -> Void)?) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "SuperTools-\(formatter.string(from: Date())).png"
+        panel.level = .floating
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            let rep = NSBitmapImageRep(cgImage: image)
+            guard let data = rep.representation(using: .png, properties: [:]) else {
+                onError?(CaptureError.allocationFailed)
+                return
+            }
+            do {
+                try data.write(to: url, options: .atomic)
+            } catch {
+                onError?(error)
+            }
         }
     }
 
@@ -462,6 +648,8 @@ public final class OverlayWindowController {
         }
         frames.removeAll()
         annotations.removeAll()
+        undoSnapshots.removeAll()
+        scrollCaptureWarningPending = false
         pendingAnnotation = nil
         gesture = nil
         selection = .null
@@ -469,8 +657,8 @@ public final class OverlayWindowController {
         windowTargets = []
         // Back to a menu bar app once the capture finishes so no Dock icon or
         // app-switcher entry lingers after the overlay closes.
-        if NSApp.activationPolicy() != .accessory {
-            NSApp.setActivationPolicy(.accessory)
+        if let app = NSApp, app.activationPolicy() != .accessory {
+            app.setActivationPolicy(.accessory)
         }
     }
 

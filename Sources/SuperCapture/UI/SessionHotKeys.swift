@@ -18,6 +18,7 @@ final class SessionHotKeys {
         case escape = 1001
         case confirmImage = 1002
         case confirmText = 1003
+        case save = 1004
     }
 
     private var references: [EventHotKeyRef] = []
