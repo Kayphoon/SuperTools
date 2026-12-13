@@ -1,13 +1,10 @@
 import AppKit
+import QuartzCore
 import SuperCapture
 import SuperClipboard
 
-/// Settings window in the shape of a macOS Settings page — sidebar on the
-/// left, one calm page per section — dressed in the Kami （紙） design
-/// language (tw93/kami): a warm parchment canvas, ink-blue (#1B365D) as the
-/// single accent, serif display type for headings, hairline rules and
-/// generous whitespace instead of shadows and glass. Dark mode keeps the
-/// same idea on a warm charcoal paper.
+/// Native settings pages on warm paper, with monospaced type, hairline rules
+/// and a terracotta accent. The dark appearance uses warm charcoal.
 ///
 /// The controller keeps its original contract with the app delegate:
 /// `present(with:)`, `update(settings:)`, `onApply`, `close()`. All settings
@@ -66,30 +63,17 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
                 blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
     }
 
-    /// Warm parchment canvas (Kami paper #F5F4ED); warm charcoal when dark.
-    private static let paper = dynamicColor(light: srgb(0xF5F4ED), dark: srgb(0x232019))
+    private static let paper = dynamicColor(light: srgb(0xF6F4ED), dark: srgb(0x221F19))
     /// Sidebar: one step deeper than the canvas.
     private static let sidebarPaper = dynamicColor(light: srgb(0xEDEAE0), dark: srgb(0x1C1A15))
     /// Card surface: near-white warm paper; a lifted warm gray when dark.
     private static let card = dynamicColor(light: srgb(0xFDFCF9), dark: srgb(0x2C2921))
     /// Warm hairline (yellow-brown undertone gray, per Kami).
-    private static let hairline = dynamicColor(light: srgb(0xDCD6C6), dark: srgb(0x454034))
-    /// Ink blue, the single accent.
-    private static let ink = dynamicColor(light: srgb(0x1B365D), dark: srgb(0x8FB0DC))
-    private static let inkFill = srgb(0x1B365D)
+    private static let hairline = dynamicColor(light: srgb(0xDCD6C6), dark: srgb(0x443F34))
+    private static let accent = dynamicColor(light: srgb(0xC96442), dark: srgb(0xDF7B58))
+    private static let accentForeground = srgb(0x171510)
     /// Keycap fill.
     private static let keycap = dynamicColor(light: srgb(0xEFECDF), dark: srgb(0x3A362B))
-
-    private static func serifFont(size: CGFloat, weight: NSFont.Weight = .semibold) -> NSFont {
-        // Songti SC is the system serif for Simplified Chinese; Kami's Chinese
-        // face is a Kai/serif, so headings set in Songti keep the paper feel
-        // without bundling a font.
-        let traits: NSFontTraitMask = weight == .bold ? .boldFontMask : []
-        if let songti = NSFontManager.shared.font(withFamily: "Songti SC", traits: traits, weight: 5, size: size) {
-            return songti
-        }
-        return .systemFont(ofSize: size, weight: weight)
-    }
 
     /// Layer-backed view whose fill/stroke are re-resolved in `updateLayer`,
     /// so the dynamic Kami colors follow light/dark appearance changes
@@ -130,7 +114,6 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private final class SidebarRowView: NSView {
         let section: Section
         var onSelect: ((Section) -> Void)?
-        var selectedFill: NSColor = .clear
         private let pill = PaperView()
         private let iconView = NSImageView()
         private let titleLabel = NSTextField(labelWithString: "")
@@ -145,7 +128,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
             iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
             iconView.translatesAutoresizingMaskIntoConstraints = false
             titleLabel.stringValue = section.title
-            titleLabel.font = .systemFont(ofSize: 13)
+            titleLabel.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
             titleLabel.translatesAutoresizingMaskIntoConstraints = false
             addSubview(iconView)
             addSubview(titleLabel)
@@ -170,8 +153,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         required init?(coder: NSCoder) { nil }
 
         func setSelected(_ selected: Bool) {
-            pill.fill = selected ? selectedFill : .clear
-            let color: NSColor = selected ? .white : .labelColor
+            pill.fill = selected ? SettingsPanel.accent : .clear
+            let color: NSColor = selected ? SettingsPanel.accentForeground : .labelColor
             titleLabel.textColor = color
             iconView.contentTintColor = color
         }
@@ -184,6 +167,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     // MARK: - State
 
     private var settings: NativeSettings
+    private let isHosted: Bool
     private var recordingTarget: RecordingTarget?
     private var keyMonitor: Any?
     private var currentSection: Section = .general
@@ -213,15 +197,18 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private let storageBytesLabel = NSTextField(labelWithString: "")
     private let storageCountsLabel = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
+    private let updateButton = NSButton(title: "检查更新…", target: nil, action: nil)
 
     var onApply: ((NativeSettings) throws -> Void)?
-    /// Wired by the app delegate to the updater's manual check.
-    var onCheckUpdates: (() -> Void)?
+    var onCheckUpdates: (() -> Void)? {
+        didSet { updateButton.isHidden = onCheckUpdates == nil }
+    }
     /// Wired by the app delegate to the clipboard store, for the storage row.
     var storageProvider: (() -> ClipboardStore.StorageUsage?)?
 
-    init(settings: NativeSettings = NativeSettings()) {
+    init(settings: NativeSettings = NativeSettings(), isHosted: Bool = false) {
         self.settings = settings
+        self.isHosted = isHosted
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 680, height: 470),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -268,6 +255,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         for section in Section.allCases {
             let page = buildPage(for: section)
             page.isHidden = section != currentSection
+            page.wantsLayer = true
             contentContainer.addSubview(page)
             page.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
@@ -279,7 +267,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
             sectionPages[section] = page
         }
 
-        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.maximumNumberOfLines = 2
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -305,11 +293,11 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         icon.heightAnchor.constraint(equalToConstant: 36).isActive = true
 
         let name = NSTextField(labelWithString: "SuperTools")
-        name.font = Self.serifFont(size: 15, weight: .bold)
+        name.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
         let versionText = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             .map { "版本 \($0)" } ?? ""
         let version = NSTextField(labelWithString: versionText)
-        version.font = .systemFont(ofSize: 11)
+        version.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         version.textColor = .secondaryLabelColor
 
         let nameStack = NSStackView(views: [name, version])
@@ -325,7 +313,6 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         var rows: [NSView] = []
         for section in Section.allCases {
             let row = SidebarRowView(section: section)
-            row.selectedFill = Self.inkFill
             row.onSelect = { [weak self] selected in self?.selectSection(selected) }
             sectionRows[section] = row
             rows.append(row)
@@ -355,15 +342,15 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         return sidebar
     }
 
-    /// One section page: serif title, quiet subtitle, then paper cards.
+    /// One section page: title, quiet subtitle, then paper cards.
     private func buildPage(for section: Section) -> NSView {
         let page = NSView()
         let title = NSTextField(labelWithString: section.title)
-        title.font = Self.serifFont(size: 20, weight: .bold)
+        title.font = .monospacedSystemFont(ofSize: 20, weight: .semibold)
         var views: [NSView] = [title]
         if !section.subtitle.isEmpty {
             let subtitle = NSTextField(wrappingLabelWithString: section.subtitle)
-            subtitle.font = .systemFont(ofSize: 12)
+            subtitle.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
             subtitle.textColor = .secondaryLabelColor
             views.append(subtitle)
         }
@@ -429,17 +416,14 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         return container
     }
 
-    /// Secondary 11 pt text with loosened line height, for the footnotes
-    /// under row labels and the About credit. Chinese sentences at the
-    /// default leading read cramped once they wrap to a second line; ~1.3x
-    /// gives the lines room without changing the font size.
+    /// Secondary 11 pt text with extra leading for wrapped Chinese footnotes.
     private func footnoteLabel(_ text: String) -> NSTextField {
         let style = NSMutableParagraphStyle()
-        style.lineHeightMultiple = 1.3
+        style.lineHeightMultiple = 1.45
         let label = NSTextField(wrappingLabelWithString: text)
         label.attributedStringValue = NSAttributedString(
             string: text,
-            attributes: [.font: NSFont.systemFont(ofSize: 11),
+            attributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
                          .foregroundColor: NSColor.secondaryLabelColor,
                          .paragraphStyle: style])
         return label
@@ -451,7 +435,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     /// regular rhythm instead of wherever a wrapped footnote leaves them.
     private func row(label: String, footnote: String? = nil, control: NSView) -> NSView {
         let title = NSTextField(labelWithString: label)
-        title.font = .systemFont(ofSize: 13)
+        title.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         var leftViews: [NSView] = [title]
         if let footnote {
             leftViews.append(footnoteLabel(footnote))
@@ -485,7 +469,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     }
 
     private func keycap(_ label: NSTextField) -> NSView {
-        label.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+        label.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
         label.alignment = .center
         let cap = PaperView()
         cap.fill = Self.keycap
@@ -511,7 +495,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         button.target = self
         button.action = action
         button.bezelStyle = .rounded
-        button.font = .systemFont(ofSize: 12)
+        button.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         button.bezelColor = Self.keycap
         button.translatesAutoresizingMaskIntoConstraints = false
         button.widthAnchor.constraint(equalToConstant: 64).isActive = true
@@ -560,7 +544,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
             keyRow(label: "截图", footnote: nil, value: captureValueLabel,
                    button: recordCaptureButton, action: #selector(recordCaptureShortcut)),
             row(label: "截图时保留打开的菜单",
-                footnote: "菜单、右键菜单等一按快捷键就会关闭。开启后先拦下截图快捷键，菜单留在画面里；需要辅助功能权限。不开也可用菜单栏里的「3 秒后截图」。",
+                footnote: "独立运行且已获辅助功能权限时，截图会自动保留打开的菜单。尚未授权时，可打开此开关前往系统设置。",
                 control: keepMenusSwitch),
             keyRow(label: "剪贴板历史", footnote: nil, value: historyValueLabel,
                    button: recordHistoryButton, action: #selector(recordHistoryShortcut))
@@ -573,9 +557,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         ])
         let restore = NSButton(title: "恢复默认按键", target: self, action: #selector(restoreDefaults))
         restore.bezelStyle = .rounded
-        restore.font = .systemFont(ofSize: 12)
+        restore.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         restore.bezelColor = Self.keycap
-        restore.contentTintColor = Self.ink
         restore.translatesAutoresizingMaskIntoConstraints = false
         let restoreRow = NSStackView(views: [NSView(), restore])
         restoreRow.orientation = .horizontal
@@ -591,7 +574,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         stepper.valueWraps = false
         stepper.target = self
         stepper.action = action
-        value.font = .systemFont(ofSize: 12)
+        value.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
         value.textColor = .secondaryLabelColor
         let stack = NSStackView(views: [value, stepper])
         stack.orientation = .horizontal
@@ -603,9 +586,9 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private func buildClipboardCard() -> NSView {
         persistenceSwitch.target = self
         persistenceSwitch.action = #selector(togglePersistence)
-        storageBytesLabel.font = .systemFont(ofSize: 13)
+        storageBytesLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
         storageBytesLabel.alignment = .right
-        storageCountsLabel.font = .systemFont(ofSize: 11)
+        storageCountsLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         storageCountsLabel.textColor = .secondaryLabelColor
         storageCountsLabel.alignment = .right
         let storageStack = NSStackView(views: [storageBytesLabel, storageCountsLabel])
@@ -638,24 +621,24 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         icon.heightAnchor.constraint(equalToConstant: 64).isActive = true
 
         let name = NSTextField(labelWithString: "SuperTools")
-        name.font = Self.serifFont(size: 17, weight: .bold)
+        name.font = .monospacedSystemFont(ofSize: 20, weight: .semibold)
         let tagline = NSTextField(wrappingLabelWithString: "截图、标注、文字识别与剪贴板历史，全部在这台 Mac 上本地完成。")
-        tagline.font = .systemFont(ofSize: 12)
+        tagline.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         tagline.textColor = .secondaryLabelColor
 
         let repo = NSButton(title: "github.com/Kayphoon/SuperTools", target: self, action: #selector(openRepository))
         repo.bezelStyle = .inline
         repo.isBordered = false
-        repo.font = .systemFont(ofSize: 12)
-        repo.contentTintColor = Self.ink
+        repo.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
 
-        let check = NSButton(title: "检查更新…", target: self, action: #selector(checkUpdatesClicked))
-        check.bezelStyle = .inline
-        check.isBordered = false
-        check.font = .systemFont(ofSize: 12)
-        check.contentTintColor = Self.ink
+        updateButton.target = self
+        updateButton.action = #selector(checkUpdatesClicked)
+        updateButton.bezelStyle = .inline
+        updateButton.isBordered = false
+        updateButton.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        updateButton.isHidden = onCheckUpdates == nil
 
-        let text = NSStackView(views: [name, tagline, repo, check])
+        let text = NSStackView(views: [name, tagline, repo, updateButton])
         text.orientation = .vertical
         text.alignment = .leading
         text.spacing = 5
@@ -665,7 +648,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         head.alignment = .top
         head.spacing = 14
 
-        let credit = footnoteLabel("界面取 Kami（紙）的纸面与墨蓝：暖纸底、单一墨蓝强调、细线分隔。")
+        let credit = footnoteLabel("界面的暖纸底与细线分隔取自 Kami（紙）。")
 
         let container = PaperView()
         container.fill = Self.card
@@ -699,17 +682,51 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
 
     @objc private func checkUpdatesClicked() {
         onCheckUpdates?()
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.stringValue = "正在检查更新，有新版本时会自动下载并安装。"
+    }
+
+    func updateUpdaterState(_ state: UpdateState) {
+        switch state {
+        case .idle, .upToDate, .failed:
+            updateButton.title = "检查更新…"
+            updateButton.isEnabled = true
+        case .available(let version):
+            updateButton.title = "下载新版本 \(version)…"
+            updateButton.isEnabled = true
+        case .checking:
+            updateButton.title = "正在检查更新…"
+            updateButton.isEnabled = false
+        case .downloading(let version):
+            updateButton.title = "正在下载 \(version)…"
+            updateButton.isEnabled = false
+        case .ready(let version):
+            updateButton.title = "新版本 \(version) 将自动安装"
+            updateButton.isEnabled = false
+        case .installing:
+            updateButton.title = "正在安装…"
+            updateButton.isEnabled = false
+        }
     }
 
     private func selectSection(_ section: Section) {
+        let changed = section != currentSection
         currentSection = section
         stopRecording()
         statusLabel.stringValue = ""
-        for (key, page) in sectionPages { page.isHidden = key != section }
+        for (key, page) in sectionPages {
+            page.isHidden = key != section
+            if changed { page.layer?.removeAnimation(forKey: "pageFade") }
+        }
         for (key, row) in sectionRows { row.setSelected(key == section) }
         if section == .clipboard { refreshStorage() }
+        if section == .shortcuts { refreshMenuPermission() }
+        if changed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.12
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            sectionPages[section]?.layer?.add(fade, forKey: "pageFade")
+        }
     }
 
     /// Re-apply the colors that live on button layers (snapshots of the
@@ -754,7 +771,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         // The switch reads as the positive form: on = icon shown.
         menuBarSwitch.state = settings.hideMenuBarIcon ? .off : .on
         pasteSwitch.state = settings.pasteOnSelect ? .on : .off
-        keepMenusSwitch.state = settings.keepMenusOpen ? .on : .off
+        refreshMenuPermission()
         autoCheckSwitch.state = settings.autoCheckUpdates ? .on : .off
         autoDownloadSwitch.state = settings.autoDownloadUpdates ? .on : .off
         autoDownloadSwitch.isEnabled = settings.autoCheckUpdates
@@ -762,6 +779,12 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         historyLimitStepper.intValue = Int32(settings.clipboardHistoryLimit)
         historyLimitValueLabel.stringValue = "\(settings.clipboardHistoryLimit) 条"
         refreshStorage()
+    }
+
+    func refreshMenuPermission() {
+        let trusted = !isHosted && PasteSynthesizer.isTrusted
+        keepMenusSwitch.state = !isHosted && (trusted || settings.keepMenusOpen) ? .on : .off
+        keepMenusSwitch.isEnabled = !isHosted && !trusted
     }
 
     /// The storage row reads the store live; it refreshes with every
@@ -779,11 +802,11 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     }
 
     private func styleRecordButton(_ button: NSButton, active: Bool) {
-        button.bezelColor = active ? Self.inkFill : Self.keycap
+        button.bezelColor = active ? Self.accent : Self.keycap
         button.attributedTitle = NSAttributedString(
             string: button.title,
-            attributes: [.foregroundColor: active ? NSColor.white : NSColor.labelColor,
-                         .font: NSFont.systemFont(ofSize: 12)])
+            attributes: [.foregroundColor: active ? Self.accentForeground : NSColor.labelColor,
+                         .font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)])
     }
 
     // MARK: - Actions
@@ -808,7 +831,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         stopRecording()
         var updated = settings
         updated.keepMenusOpen = (keepMenusSwitch.state == .on)
-        applyUpdatedSettings(updated, message: updated.keepMenusOpen ? "截图时将保留打开的菜单" : "")
+        applyUpdatedSettings(updated, message: updated.keepMenusOpen ? "请在系统设置中授予辅助功能权限。" : "")
     }
 
     @objc private func togglePersistence() {
