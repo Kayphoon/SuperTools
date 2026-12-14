@@ -364,7 +364,9 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
-        stack.setCustomSpacing(6, after: title)
+        if !section.subtitle.isEmpty {
+            stack.setCustomSpacing(6, after: title)
+        }
         stack.translatesAutoresizingMaskIntoConstraints = false
         page.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -645,31 +647,18 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         head.orientation = .horizontal
         head.alignment = .top
         head.spacing = 14
-
-        let credit = footnoteLabel("界面的暖纸底与细线分隔取自 Kami（紙）。")
+        head.translatesAutoresizingMaskIntoConstraints = false
 
         let container = PaperView()
         container.fill = Self.card
         container.stroke = Self.hairline
         container.corner = 10
-        let rule = PaperView()
-        rule.fill = Self.hairline
-        rule.translatesAutoresizingMaskIntoConstraints = false
-        rule.heightAnchor.constraint(equalToConstant: 1).isActive = true
-        let stack = NSStackView(views: [head, rule, credit])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(stack)
+        container.addSubview(head)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -14),
-            head.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            rule.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            credit.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            head.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            head.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            head.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            head.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -14)
         ])
         return container
     }

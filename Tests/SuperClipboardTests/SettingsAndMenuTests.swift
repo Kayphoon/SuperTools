@@ -112,4 +112,24 @@ struct SettingsAndMenuTests {
         #expect(updater.state == .failed(UpdateError.invalidBundle.localizedDescription))
         #expect(!files.fileExists(atPath: staged.path))
     }
+
+    @Test @MainActor func settingsPanelOmitsDesignAttributionCopy() throws {
+        let panel = SettingsPanel(settings: NativeSettings())
+        let root = try #require(panel.window?.contentView)
+
+        func collectLabels(in view: NSView) -> [String] {
+            var texts: [String] = []
+            if let field = view as? NSTextField, !field.stringValue.isEmpty {
+                texts.append(field.stringValue)
+            }
+            for subview in view.subviews {
+                texts.append(contentsOf: collectLabels(in: subview))
+            }
+            return texts
+        }
+
+        let labels = collectLabels(in: root)
+        #expect(labels.contains { $0.contains("截图、标注、文字识别与剪贴板历史") })
+        #expect(!labels.contains { $0.localizedCaseInsensitiveContains("Kami") || $0.contains("取自") })
+    }
 }
