@@ -26,6 +26,13 @@ struct MenuKeyTapTests {
         #expect(MenuKeyTap.matches(keyCode: 0, flags: [.maskControl, .maskAlternate], shortcut: custom))
     }
 
+    @Test func testInterceptsWhileActiveOnlyWhenOwnStatusMenuIsOpen() {
+        #expect(MenuKeyTap.shouldIntercept(isAppActive: false, allowsWhileActive: false))
+        #expect(MenuKeyTap.shouldIntercept(isAppActive: false, allowsWhileActive: true))
+        #expect(!MenuKeyTap.shouldIntercept(isAppActive: true, allowsWhileActive: false))
+        #expect(MenuKeyTap.shouldIntercept(isAppActive: true, allowsWhileActive: true))
+    }
+
     @Test func testKeepMenusOpenIsOffByDefaultAndSurvivesARoundTrip() throws {
         #expect(NativeSettings().keepMenusOpen == false)
         // A settings.json from an older build has no such key.

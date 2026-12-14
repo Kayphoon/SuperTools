@@ -38,11 +38,14 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var monitor: PasteboardMonitor?
     private var overlay: OverlayWindowController?
     private var history: HistoryPanel?
-    private var settingsPanel: SettingsPanel?
+    var settingsPanel: SettingsPanel?
     private var updater: Updater?
+    private var updateItem: NSMenuItem?
+    private let launchAtLogin = LaunchAtLoginController.live
     private let keys = GlobalHotKeys()
     private var hotKeysRegistered = false
     private let menuKeyTap = MenuKeyTap()
+    private(set) var isStatusMenuOpen = false
     /// When the last capture was started, so the event tap and the Carbon hot
     /// key reporting the same key press start one capture, not two.
     private var lastCaptureTrigger: Date?
@@ -53,7 +56,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var ocrSequence = 0
     private var pendingInput = Data()
     private var discardingInput = false
-    private var settings = NativeSettings()
+    var settings = NativeSettings()
     private var clearConfirmation: NSPanel?
 
     /// Hosted mode is driven by the external desktop host over stdin/stdout;
@@ -105,7 +108,9 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let storeDirectory = cacheRoot.appendingPathComponent("clipboard", isDirectory: true)
             Self.migrateLegacyCache(from: cacheRoot, into: storeDirectory)
             let store = try ClipboardStore(directory: storeDirectory,
-                                           historyLimit: settings.clipboardHistoryLimit)
+                                           limitMode: settings.clipboardLimitMode,
+                                           historyLimit: settings.clipboardHistoryLimit,
+                                           storageLimitMB: settings.clipboardStorageLimitMB)
             self.store = store
             if hasPersistedSettings {
                 try store.setImagePersistenceEnabled(settings.imagePersistenceEnabled)
@@ -119,6 +124,16 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let overlay = OverlayWindowController()
             overlay.onSave = { [weak self] image in self?.savePNG(image) }
             overlay.onCapture = { [weak self] image, textOnly in self?.captured(image, textOnly: textOnly) }
+            overlay.onGrabCompleted = { [weak self] in
+                // Dismiss the status menu only after the grab has frozen it into
+                // the frames, ending the nested tracking loop so the overlay can
+                // receive pointer and keyboard events cleanly.
+                // Deliberately no NSApp.deactivate() here: deactivating and then
+                // re-activating around the grab swapped the menu bar (and, on
+                // notched displays, the safe area) twice per trigger, which read
+                // as a whole-screen shake.
+                self?.statusItem?.menu?.cancelTrackingWithoutAnimation()
+            }
             overlay.onError = { [weak self] error in self?.show(error) }
             overlay.imageKey = settings.imageKey
             overlay.textKey = settings.textKey
@@ -137,11 +152,22 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self.emit("SUPERIU_NATIVE_SETTINGS ", self.settings)
             }
             self.settingsPanel = settingsPanel
+            settingsPanel.onRequestScreenRecordingPermission = { [weak self] in
+                guard let self else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                if !CGRequestScreenCaptureAccess() {
+                    self.openScreenRecordingSettings()
+                }
+                self.settingsPanel?.refreshScreenRecordingPermission()
+                if let menu = self.statusItem?.menu {
+                    self.refreshStatusMenu(menu, settings: self.settings,
+                                           hasScreenAccess: CGPreflightScreenCaptureAccess())
+                }
+            }
             if !isHosted {
                 let updater = Updater()
-                updater.onStateChange = { [weak settingsPanel] state in
-                    Diagnostics.log("update: state=\(state)")
-                    settingsPanel?.updateUpdaterState(state)
+                updater.onStateChange = { [weak self] state in
+                    self?.applyUpdateState(state)
                 }
                 // Updates install themselves once verified; the gate keeps an
                 // install from replacing the app mid-capture.
@@ -149,13 +175,24 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 updater.onUpToDate = { [weak self] in self?.announce("已是最新版本") }
                 updater.onCheckFailed = { [weak self] message in self?.announce(message) }
                 self.updater = updater
-                settingsPanel.onCheckUpdates = { [weak updater] in
-                    guard let updater else { return }
-                    if case .available = updater.state {
-                        updater.downloadNow()
-                    } else {
-                        updater.checkNow(userInitiated: true)
-                    }
+                settingsPanel.onCheckUpdates = { [weak self] in
+                    self?.triggerManualUpdate()
+                }
+                settingsPanel.onRequestAccessibilityPermission = { [weak self] in
+                    PasteSynthesizer.requestPermission()
+                    PasteSynthesizer.openAccessibilitySettings()
+                    self?.refreshMenuKeyTap()
+                }
+                settingsPanel.launchAtLoginStatus = { [weak self] in
+                    self?.launchAtLogin.status ?? .unavailable
+                }
+                settingsPanel.onToggleLaunchAtLogin = { [weak self] enabled in
+                    guard let self else { return }
+                    let status = try self.launchAtLogin.setEnabled(enabled)
+                    Diagnostics.log("launchAtLogin: enabled=\(enabled) status=\(status)")
+                }
+                settingsPanel.onOpenLoginItemsSettings = { [weak self] in
+                    self?.launchAtLogin.openSettings()
                 }
             }
             settingsPanel.storageProvider = { [weak store] in store?.storageUsage() }
@@ -163,6 +200,13 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             observeShowMenuBarRequest()
             keys.capture = { [weak self] in self?.triggerCapture() }
             menuKeyTap.onCapture = { [weak self] in self?.triggerCapture() }
+            menuKeyTap.onTrustChange = { [weak self] _ in
+                self?.settingsPanel?.refreshAccessibilityPermission()
+            }
+            menuKeyTap.allowsInterceptWhileActive = { [weak self] in
+                guard let self else { return false }
+                return self.isStatusMenuOpen && !(self.settingsPanel?.isRecordingShortcut ?? false)
+            }
             keys.history = { [weak self] in self?.showHistory() }
             if !isHosted {
                 do {
@@ -176,6 +220,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             monitor.start()
             updater?.start(autoCheck: settings.autoCheckUpdates, autoDownload: settings.autoDownloadUpdates)
+            if !isHosted {
+                DispatchQueue.main.async { [weak self] in
+                    self?.runInitialPermissionsSetupIfNeeded()
+                }
+            }
             if isHosted {
                 FileHandle.standardInput.readabilityHandler = { [weak self] handle in
                     // Foundation can wait for a full 4096 bytes on an open pipe.
@@ -211,21 +260,53 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
+    private func runInitialPermissionsSetupIfNeeded() {
+        let setup = InitialPermissionsSetup.live(
+            isHosted: { [weak self] in self?.isHosted ?? true },
+            launchAtLogin: launchAtLogin,
+            onFinish: { [weak self] in
+                guard let self else { return }
+                self.refreshMenuKeyTap()
+                self.settingsPanel?.refreshPermissions()
+                if let menu = self.statusItem?.menu {
+                    self.refreshStatusMenu(menu, settings: self.settings,
+                                           hasScreenAccess: CGPreflightScreenCaptureAccess())
+                }
+            }
+        )
+        _ = setup.runIfNeeded()
+    }
+
     private func refreshMenuKeyTap() {
-        let enabled = Self.shouldEnableMenuKeyTap(isHosted: isHosted, hotKeysRegistered: hotKeysRegistered,
-                                                  isTrusted: PasteSynthesizer.isTrusted)
+        let enabled = Self.shouldEnableMenuKeyTap(isHosted: isHosted, hotKeysRegistered: hotKeysRegistered)
         menuKeyTap.update(enabled: enabled, shortcut: settings.captureShortcut)
     }
 
-    static func shouldEnableMenuKeyTap(isHosted: Bool, hotKeysRegistered: Bool,
-                                       isTrusted: @autoclosure () -> Bool) -> Bool {
-        !isHosted && hotKeysRegistered && isTrusted()
+    static func shouldEnableMenuKeyTap(isHosted: Bool, hotKeysRegistered: Bool) -> Bool {
+        // MenuKeyTap itself checks AXIsProcessTrusted() before installing and
+        // quietly rechecks every 5 s so a grant made later takes effect without
+        // relaunching or prompting.
+        !isHosted && hotKeysRegistered
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         guard settingsPanel != nil else { return }
         refreshMenuKeyTap()
-        settingsPanel?.refreshMenuPermission()
+        settingsPanel?.refreshPermissions()
+        if let menu = statusItem?.menu {
+            refreshStatusMenu(menu, settings: settings, hasScreenAccess: CGPreflightScreenCaptureAccess())
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        handleReopen()
+    }
+
+    @discardableResult
+    func handleReopen(isHosted hostedOverride: Bool? = nil) -> Bool {
+        guard !(hostedOverride ?? isHosted), settingsPanel != nil else { return false }
+        revealMenuBar(reason: "reopen")
+        return true
     }
 
     private func applySettings(_ configuration: NativeSettings) throws {
@@ -236,7 +317,9 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         let enablingPaste = configuration.pasteOnSelect && !settings.pasteOnSelect
         try keys.configure(capture: configuration.captureShortcut, history: configuration.historyShortcut) {
-            try store.setLimit(configuration.clipboardHistoryLimit)
+            try store.setLimits(mode: configuration.clipboardLimitMode,
+                                historyLimit: configuration.clipboardHistoryLimit,
+                                storageLimitMB: configuration.clipboardStorageLimitMB)
             try store.setImagePersistenceEnabled(configuration.imagePersistenceEnabled)
         }
         hotKeysRegistered = true
@@ -381,13 +464,23 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         applyMenuBarVisibility()
     }
 
-    func makeStatusMenu() -> NSMenu {
+    func makeStatusMenu(includeUpdates: Bool? = nil) -> NSMenu {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.delegate = self
         menu.addItem(action("框选 / 窗口截图", #selector(capture)))
         menu.addItem(action("剪贴板历史", #selector(showHistory)))
         menu.addItem(action("清空历史…", #selector(clearHistory)))
         menu.addItem(action("偏好设置…", #selector(showSettings), keyEquivalent: ","))
+        if includeUpdates ?? !isHosted {
+            let state = updater?.state ?? .idle
+            let update = action(state.actionTitle, #selector(triggerManualUpdate))
+            update.isEnabled = state.isActionEnabled
+            menu.addItem(update)
+            updateItem = update
+        } else {
+            updateItem = nil
+        }
         menu.addItem(action("退出 SuperTools", #selector(quit), keyEquivalent: "q"))
         return menu
     }
@@ -395,6 +488,14 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     func menuNeedsUpdate(_ menu: NSMenu) {
         refreshStatusMenu(menu, settings: settings, hasScreenAccess: CGPreflightScreenCaptureAccess())
         refreshMenuKeyTap()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        isStatusMenuOpen = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isStatusMenuOpen = false
     }
 
     func refreshStatusMenu(_ menu: NSMenu, settings: NativeSettings, hasScreenAccess: Bool) {
@@ -444,13 +545,16 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    /// A second launch means the icon is hidden and the user wants it back.
-    private func revealMenuBar() {
-        Diagnostics.log("menu: reveal requested by a second launch")
-        settings.hideMenuBarIcon = false
-        try? settingsStore?.save(settings)
-        applyMenuBarVisibility()
-        settingsPanel?.update(settings: settings)
+    /// A reopen or second launch brings back a hidden status item and opens
+    /// preferences so the user always has a direct entry point.
+    private func revealMenuBar(reason: String = "second launch") {
+        Diagnostics.log("menu: reveal requested by \(reason)")
+        if settings.hideMenuBarIcon {
+            settings.hideMenuBarIcon = false
+            try? settingsStore?.save(settings)
+            applyMenuBarVisibility()
+            settingsPanel?.update(settings: settings)
+        }
         showSettings()
     }
 
@@ -476,14 +580,6 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         notice.close()
         history?.window?.orderOut(nil)
         settingsPanel?.window?.orderOut(nil)
-        // A hotkey can also fire while this status menu is being tracked. Dismiss
-        // the menu before grabbing, or it ends up in the screenshot.
-        // Deliberately no NSApp.deactivate() here: deactivating and then
-        // re-activating around the grab swapped the menu bar (and, on notched
-        // displays, the safe area) twice per trigger, which read as a
-        // whole-screen shake. Cancelling the menu tracking is enough; the
-        // overlay's key-settling loop acquires the keyboard on its own.
-        statusItem?.menu?.cancelTrackingWithoutAnimation()
         guard ensureScreenRecordingPermission() else { return }
         overlay?.present()
     }
@@ -496,6 +592,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     /// menu item asks for it explicitly and points at System Settings on refusal.
     private func ensureScreenRecordingPermission() -> Bool {
         if CGPreflightScreenCaptureAccess() { return true }
+        statusItem?.menu?.cancelTrackingWithoutAnimation()
         Diagnostics.log("permission: requesting screen recording access")
         NSApp.activate(ignoringOtherApps: true)
         if CGRequestScreenCaptureAccess() {
@@ -541,6 +638,22 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsPanel?.present(with: settings)
     }
 
+    func applyUpdateState(_ state: UpdateState) {
+        Diagnostics.log("update: state=\(state)")
+        updateItem?.title = state.actionTitle
+        updateItem?.isEnabled = state.isActionEnabled
+        settingsPanel?.updateUpdaterState(state)
+    }
+
+    @objc private func triggerManualUpdate() {
+        guard let updater else { return }
+        if case .available = updater.state {
+            updater.downloadNow()
+        } else {
+            updater.checkNow(userInitiated: true)
+        }
+    }
+
     private func cancelRecognition() {
         ocrSequence += 1
         ocrTask?.cancel()
@@ -581,13 +694,23 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     id = copied
                     let thumb = store.entries.first { $0.id == copied }?.thumbnail
                     showCapture(image, thumbnail: thumb, id: copied, failure: nil)
-                    guard copied != nil else { return }
+                    guard copied != nil, OCRService.allows(image) else { return }
                 case .failure(let error):
                     showCapture(image, thumbnail: nil, id: nil, failure: error)
                     return
                 }
             }
             if textOnly {
+                guard OCRService.allows(image) else {
+                    notice.showRecoverableNotice(
+                        title: "已跳过文字识别",
+                        message: OCRFailure.imageTooTall.localizedDescription,
+                        action: .init(title: "另存为 PNG", symbolName: "square.and.arrow.down") { [weak self] in
+                            self?.savePNG(image)
+                        }
+                    )
+                    return
+                }
                 // The first request in a process pays the whole recogniser load. Say so
                 // instead of leaving the user staring at the same hint for 13 s.
                 let prepared = await ocr.isPrepared
@@ -630,14 +753,16 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func showCapture(_ image: CGImage, thumbnail: CGImage?, id: String?, failure: Error?) {
         let save: () -> Void = { [weak self] in self?.savePNG(image) }
-        let recognize: () -> Void = { [weak self] in self?.captured(image, textOnly: true, historyID: id) }
+        let allowsOCR = OCRService.allows(image)
+        let recognize: (() -> Void)? = allowsOCR ? { [weak self] in self?.captured(image, textOnly: true, historyID: id) } : nil
         if id == nil {
             notice.showTallImageWarning(image: image, thumbnail: try? ImageDiskCache.thumbnail(image),
                                         heightPixels: image.height, failure: failure, ocrActionKey: settings.textKey,
                                         onSave: save, onOCR: recognize)
         } else {
+            let metadata = allowsOCR ? "PNG" : "PNG · 超长已跳过 OCR"
             notice.showCapturePreview(image: image, thumbnail: thumbnail, dimensions: "\(image.width)×\(image.height)",
-                                      metadata: "PNG", ocrActionKey: settings.textKey, onSave: save, onOCR: recognize)
+                                      metadata: metadata, ocrActionKey: settings.textKey, onSave: save, onOCR: recognize)
         }
     }
 

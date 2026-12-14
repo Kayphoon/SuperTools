@@ -14,22 +14,50 @@ public struct ClipboardEntry {
     public internal(set) var sourceBundleID: String? = nil
 }
 
-/// One adjustable cap for the whole history — images and texts counted
-/// together, at the user's call (2026-11-26: no per-kind split). The
-/// long-standing text cap of 200 is the default. One source of truth — the
-/// store clamps with the same helper the settings layer decodes with, so a
-/// hand-edited settings file cannot push the store past the range either.
-/// Images keep their own disk rules (7 days / 50 MB) regardless of count.
-public enum ClipboardLimits {
-    public static let range = 20...1000
-    public static let defaultLimit = 200
+public enum ClipboardLimitMode: String, Codable, Hashable, Sendable {
+    case space
+    case count
+}
 
-    static func allowsImage(width: Int, height: Int, maxHeight: Int = 16_384) -> Bool {
-        width > 0 && height > 0 && width <= 16_384 && height <= maxHeight && width * height <= 64_000_000
+/// Shared clipboard retention limits. One source of truth: both the store and
+/// settings decoder clamp through these helpers so a hand-edited settings file
+/// cannot push the store outside supported bounds.
+public enum ClipboardLimits {
+    /// Entry-count mode range (images and texts counted together).
+    public static let range = 20...5000
+    public static let defaultLimit = 200
+    /// Space-mode storage range in decimal MB (1 MB = 1,000,000 bytes, matching
+    /// macOS ByteCountFormatter `.file` display).
+    public static let storageRangeMB = 50...4096
+    public static let defaultStorageLimitMB = 200
+    public static let bytesPerMB = 1_000_000
+    /// Entry safety ceiling in space mode so live keystroke search stays fast.
+    public static let spaceModeEntryCeiling = 5000
+    /// In-memory byte cap when in space mode with disk cache disabled (64 MB).
+    public static let memorySpaceCeilingBytes = 64_000_000
+    /// Disk byte safety ceiling when in count mode with disk cache enabled (1 GB).
+    public static let countModeDiskCeilingBytes = 1_000_000_000
+    /// Single-image byte cap for external pasteboard reads and disk caching.
+    public static let maxSingleImageBytes = 100_000_000
+    /// Image dimension safety guards: scroll captures have no fixed height cap,
+    /// while total pixels stay bounded to prevent runaway bitmap allocation.
+    public static let maxImageWidth = 16_384
+    public static let maxImagePixels = 64_000_000
+
+    static func allowsImage(width: Int, height: Int) -> Bool {
+        width > 0 && height > 0 && width <= maxImageWidth && width <= maxImagePixels / height
     }
 
     public static func clamped(_ value: Int) -> Int {
         min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    public static func clampedStorageMB(_ value: Int) -> Int {
+        min(max(value, storageRangeMB.lowerBound), storageRangeMB.upperBound)
+    }
+
+    public static func maxSingleImageBytes(forDiskLimit diskBytes: Int) -> Int {
+        min(diskBytes / 2, maxSingleImageBytes)
     }
 }
 
@@ -37,12 +65,35 @@ public enum ClipboardLimits {
 public final class ClipboardStore {
     public private(set) var entries: [ClipboardEntry] = []
     public private(set) var imagePersistenceEnabled = false
+    public private(set) var limitMode: ClipboardLimitMode
     public private(set) var maxEntries: Int
+    public private(set) var storageLimitMB: Int
     public var onError: ((Error) -> Void)?
+    /// Internal overrides used by unit tests to exercise byte-budget boundaries
+    /// without allocating tens of megabytes of synthetic fixtures.
+    var diskByteLimitOverride: Int?
+    var memoryByteLimitOverride: Int?
     private let cache: ImageDiskCache
     private let indexURL: URL
     private let maxTextBytes = 16 * 1024
     private let maxOCRBytes = 32 * 1024
+    private static let maxIndexFileBytes = 32 * 1024 * 1024
+
+    public var effectiveEntryLimit: Int {
+        limitMode == .count ? maxEntries : ClipboardLimits.spaceModeEntryCeiling
+    }
+
+    public var effectiveDiskByteLimit: Int {
+        diskByteLimitOverride
+            ?? (limitMode == .space
+                ? storageLimitMB * ClipboardLimits.bytesPerMB
+                : ClipboardLimits.countModeDiskCeilingBytes)
+    }
+
+    public var effectiveMemoryByteLimit: Int {
+        memoryByteLimitOverride
+            ?? min(storageLimitMB * ClipboardLimits.bytesPerMB, ClipboardLimits.memorySpaceCeilingBytes)
+    }
 
     private struct SavedEntry: Codable {
         let id: String
@@ -54,18 +105,23 @@ public final class ClipboardStore {
     }
 
     public init(directory: URL,
-                historyLimit: Int = ClipboardLimits.defaultLimit) throws {
+                limitMode: ClipboardLimitMode = .count,
+                historyLimit: Int = ClipboardLimits.defaultLimit,
+                storageLimitMB: Int = ClipboardLimits.defaultStorageLimitMB) throws {
+        self.limitMode = limitMode
         maxEntries = ClipboardLimits.clamped(historyLimit)
+        self.storageLimitMB = ClipboardLimits.clampedStorageMB(storageLimitMB)
         cache = ImageDiskCache(directory: directory)
         indexURL = directory.appendingPathComponent("history.json")
         guard FileManager.default.fileExists(atPath: indexURL.path) else { return }
         let size = try indexURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size <= 8 * 1024 * 1024 else { throw ClipboardError.invalidCache }
+        guard size <= Self.maxIndexFileBytes else { throw ClipboardError.invalidCache }
         let saved = try JSONDecoder().decode([SavedEntry].self, from: Data(contentsOf: indexURL))
         // Sanity bound against a corrupt index, not the live cap: a file
         // written under a higher cap must still load after the cap is
-        // lowered — reconcile() below trims it to maxEntries.
-        guard saved.count <= ClipboardLimits.range.upperBound else { throw ClipboardError.invalidCache }
+        // lowered — reconcile() below trims it to the active limit.
+        let maxLoadCount = max(ClipboardLimits.range.upperBound, ClipboardLimits.spaceModeEntryCeiling)
+        guard saved.count <= maxLoadCount else { throw ClipboardError.invalidCache }
         imagePersistenceEnabled = true
         var seen = Set<String>()
         for row in saved {
@@ -97,11 +153,30 @@ public final class ClipboardStore {
         SHA256.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Applies a new history cap and reconciles immediately, so lowering it
+    static func estimatedMemoryBytes(for entry: ClipboardEntry) -> Int {
+        switch entry.kind {
+        case .text:
+            return (entry.text?.utf8.count ?? 0) + 256
+        case .image:
+            let thumbBytes = entry.thumbnail.map { $0.bytesPerRow * $0.height } ?? 0
+            return thumbBytes + (entry.ocrText?.utf8.count ?? 0) + 256
+        }
+    }
+
+    /// Applies a new entry-count cap and reconciles immediately, so lowering it
     /// trims the oldest entries (and their saved files) right away instead
     /// of waiting for the next copy.
     public func setLimit(_ limit: Int) throws {
         maxEntries = ClipboardLimits.clamped(limit)
+        try reconcile()
+    }
+
+    /// Applies the active retention mode and limits, reconciling immediately so
+    /// switching modes or lowering a cap trims oldest entries right away.
+    public func setLimits(mode: ClipboardLimitMode, historyLimit: Int, storageLimitMB: Int) throws {
+        self.limitMode = mode
+        self.maxEntries = ClipboardLimits.clamped(historyLimit)
+        self.storageLimitMB = ClipboardLimits.clampedStorageMB(storageLimitMB)
         try reconcile()
     }
 
@@ -110,17 +185,27 @@ public final class ClipboardStore {
         /// (saved originals plus the history index). Zero while image
         /// persistence is off — history then lives in memory only.
         public let diskBytes: Int
+        public let memoryBytes: Int
         public let imageEntries: Int
         public let savedImageFiles: Int
         public let textEntries: Int
+        public let limitMode: ClipboardLimitMode
+        public let diskLimitBytes: Int
+        public let memoryLimitBytes: Int
+        public let entryLimit: Int
     }
 
     public func storageUsage() -> StorageUsage {
         StorageUsage(
             diskBytes: (try? cache.bytes()) ?? 0,
+            memoryBytes: entries.reduce(0) { $0 + Self.estimatedMemoryBytes(for: $1) },
             imageEntries: entries.filter { $0.kind == .image }.count,
             savedImageFiles: entries.filter { $0.imageURL != nil }.count,
-            textEntries: entries.filter { $0.kind == .text }.count)
+            textEntries: entries.filter { $0.kind == .text }.count,
+            limitMode: limitMode,
+            diskLimitBytes: effectiveDiskByteLimit,
+            memoryLimitBytes: effectiveMemoryByteLimit,
+            entryLimit: effectiveEntryLimit)
     }
 
     public func setImagePersistenceEnabled(_ enabled: Bool) throws {
@@ -187,13 +272,18 @@ public final class ClipboardStore {
         let source = existingSource(for: id) ?? source
         let url: URL?
         if imagePersistenceEnabled {
-            url = try cache.save(image, hash: hash, png: prepared.png) { incomingBytes in
-                while try cache.bytes() + incomingBytes > ImageDiskCache.byteLimit - 8 * 1024 * 1024 {
+            let diskLimit = effectiveDiskByteLimit
+            let singleImageCap = ClipboardLimits.maxSingleImageBytes(forDiskLimit: diskLimit)
+            url = try cache.save(image, hash: hash, png: prepared.png, maxImageBytes: singleImageCap) { incomingBytes in
+                while try cache.bytes() + incomingBytes + 4 * 1024 > diskLimit {
                     guard let index = entries.lastIndex(where: { $0.kind == .image && $0.imageURL != nil }) else {
-                        throw ClipboardError.imageTooLarge
+                        if incomingBytes > diskLimit { throw ClipboardError.imageTooLarge }
+                        break
                     }
                     let removed = entries.remove(at: index)
-                    if let file = removed.imageURL { try FileManager.default.removeItem(at: file) }
+                    if let file = removed.imageURL, FileManager.default.fileExists(atPath: file.path) {
+                        try FileManager.default.removeItem(at: file)
+                    }
                 }
             }
         } else { url = nil }
@@ -271,29 +361,39 @@ public final class ClipboardStore {
     public func prune() throws { try reconcile() }
 
     private func reconcile() throws {
-        let cutoff = Date().addingTimeInterval(-7 * 24 * 60 * 60)
-        var kept: [ClipboardEntry] = []
-        for entry in entries {
-            guard kept.count < maxEntries else { break }
-            // Image entries expire after 7 days, as before; texts do not.
-            if entry.kind == .image, entry.createdAt < cutoff { continue }
-            kept.append(entry)
+        let entryCap = effectiveEntryLimit
+        if entries.count > entryCap {
+            entries.removeLast(entries.count - entryCap)
         }
-        entries = kept
-        guard imagePersistenceEnabled else { return }
+        guard imagePersistenceEnabled else {
+            if limitMode == .space {
+                let memoryLimit = effectiveMemoryByteLimit
+                var totalMemory = entries.reduce(0) { $0 + Self.estimatedMemoryBytes(for: $1) }
+                while totalMemory > memoryLimit {
+                    if let imageIndex = entries.lastIndex(where: { $0.kind == .image }) {
+                        let removed = entries.remove(at: imageIndex)
+                        totalMemory -= Self.estimatedMemoryBytes(for: removed)
+                    } else if let removed = entries.popLast() {
+                        totalMemory -= Self.estimatedMemoryBytes(for: removed)
+                    } else {
+                        break
+                    }
+                }
+            }
+            return
+        }
         try cache.ensureDirectory()
-        var retainedFiles = Set(entries.compactMap { $0.imageURL?.lastPathComponent })
+        let retainedFiles = Set(entries.compactMap { $0.imageURL?.lastPathComponent })
+        var imageFileSizes: [String: Int] = [:]
+        var imageFilesBytes = 0
         for file in try cache.files() where file.lastPathComponent != "history.json" {
-            if !retainedFiles.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }
-        }
-        // Reserve enough for the largest possible bounded metadata index before
-        // committing it, so the final directory can never exceed 50 MB.
-        while try cache.bytes() > ImageDiskCache.byteLimit - 8 * 1024 * 1024,
-              let index = entries.lastIndex(where: { $0.kind == .image && $0.imageURL != nil }) {
-            let removed = entries.remove(at: index)
-            if let file = removed.imageURL {
+            let name = file.lastPathComponent
+            if !retainedFiles.contains(name) {
                 try FileManager.default.removeItem(at: file)
-                retainedFiles.remove(file.lastPathComponent)
+            } else {
+                let size = cache.fileSize(at: file)
+                imageFileSizes[name] = size
+                imageFilesBytes += size
             }
         }
         var saved = entries.compactMap { entry -> SavedEntry? in
@@ -302,15 +402,35 @@ public final class ClipboardStore {
                               createdAt: entry.createdAt, sourceBundleID: entry.sourceBundleID)
         }
         var data = try JSONEncoder().encode(saved)
-        while data.count > 8 * 1024 * 1024, let removed = entries.popLast() {
-            if let file = removed.imageURL, FileManager.default.fileExists(atPath: file.path) {
-                try FileManager.default.removeItem(at: file)
+        let diskLimit = effectiveDiskByteLimit
+        while imageFilesBytes + data.count > diskLimit || data.count > Self.maxIndexFileBytes {
+            // Prefer evicting the oldest saved image when disk space is tight so
+            // large screenshots never wipe out recent text history first.
+            if imageFilesBytes + data.count > diskLimit,
+               let index = entries.lastIndex(where: { $0.kind == .image && $0.imageURL != nil }) {
+                let removed = entries.remove(at: index)
+                if let file = removed.imageURL {
+                    if FileManager.default.fileExists(atPath: file.path) {
+                        try FileManager.default.removeItem(at: file)
+                    }
+                    imageFilesBytes -= imageFileSizes.removeValue(forKey: file.lastPathComponent) ?? 0
+                }
+                saved.removeAll { $0.id == removed.id }
+                data = try JSONEncoder().encode(saved)
+                continue
+            }
+            guard let removed = entries.popLast() else { break }
+            if let file = removed.imageURL {
+                if FileManager.default.fileExists(atPath: file.path) {
+                    try FileManager.default.removeItem(at: file)
+                }
+                imageFilesBytes -= imageFileSizes.removeValue(forKey: file.lastPathComponent) ?? 0
             }
             saved.removeAll { $0.id == removed.id }
             data = try JSONEncoder().encode(saved)
         }
         try data.write(to: indexURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: indexURL.path)
-        guard try cache.bytes() <= ImageDiskCache.byteLimit else { throw ClipboardError.invalidCache }
+        guard try cache.bytes() <= diskLimit else { throw ClipboardError.invalidCache }
     }
 }

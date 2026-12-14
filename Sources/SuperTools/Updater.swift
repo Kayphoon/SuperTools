@@ -33,6 +33,24 @@ enum UpdateState: Equatable {
     case ready(String)        // downloaded and verified, install scheduled
     case installing
     case failed(String)
+
+    var actionTitle: String {
+        switch self {
+        case .idle, .upToDate, .failed: return "检查更新…"
+        case .available(let version): return "下载新版本 \(version)…"
+        case .checking: return "正在检查更新…"
+        case .downloading(let version): return "正在下载 \(version)…"
+        case .ready(let version): return "新版本 \(version) 将自动安装"
+        case .installing: return "正在安装…"
+        }
+    }
+
+    var isActionEnabled: Bool {
+        switch self {
+        case .idle, .upToDate, .failed, .available: return true
+        case .checking, .downloading, .ready, .installing: return false
+        }
+    }
 }
 
 enum UpdateError: LocalizedError {

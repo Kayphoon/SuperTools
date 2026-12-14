@@ -155,6 +155,11 @@ public final class OverlayWindowController {
     }
 
     public var onCapture: ((CGImage, Bool) -> Void)?
+    /// Called right after display frames are captured (or if capture fails),
+    /// immediately before showing the overlay panels or surfacing an error.
+    /// Lets the app dismiss its own open status menu once it is frozen into the
+    /// captured frames instead of closing it before the grab.
+    public var onGrabCompleted: (() -> Void)?
     /// Called when the user triggers Save (`⌘S` or the toolbar "保存" button).
     /// When unset, the overlay falls back to a local PNG `NSSavePanel`.
     public var onSave: ((CGImage) -> Void)?
@@ -267,12 +272,14 @@ public final class OverlayWindowController {
                     panel.setFrame(display.frame, display: false)
                     canvas.refresh()
                 }
+                onGrabCompleted?()
                 present(images.count)
             } catch is CancellationError {
                 Diagnostics.log("overlay: capture cancelled")
             } catch {
                 Diagnostics.log("overlay: capture failed — \(error.localizedDescription)")
                 if token == generation {
+                    onGrabCompleted?()
                     cancel()
                     onError?(error)
                 }

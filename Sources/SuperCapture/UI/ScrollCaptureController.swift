@@ -204,7 +204,7 @@ private final class BorderView: NSView {
     }
 }
 
-/// Thin 4 pt rounded progress bar comparing captured pixel height to the 16,384 px history budget.
+/// Thin 4 pt rounded progress bar comparing captured pixel height to the 16,384 px OCR threshold.
 @MainActor
 private final class HeightBudgetBarView: NSView {
     private let fillLayer = CALayer()
@@ -393,7 +393,7 @@ final class ScrollCaptureController {
     var onSave: ((CGImage) -> Void)?
     var onCancel: (() -> Void)?
 
-    static let historyHeightBudget = 16_384
+    static let ocrHeightBudget = OCRService.maxImageHeight
     static let failurePauseThreshold = 25
     private static let maxSegmentHistory = 6
     private static let panelWidth: CGFloat = 248
@@ -401,7 +401,6 @@ final class ScrollCaptureController {
     private static let loupeHeight: CGFloat = 92
 
     private nonisolated static let maxPixelCount = 64_000_000   // same budget as AnnotationRenderer
-    private nonisolated static let maxHeight = 24_000
 
     private let selection: CGRect
     private let displayFrame: CGRect
@@ -608,8 +607,8 @@ final class ScrollCaptureController {
         headerRow.alignment = .centerY
         headerRow.spacing = 6
 
-        // Row 2: 16,384 px history budget readout + progress bar
-        let budget = NSTextField(labelWithString: "历史预算 0 / 16,384 px")
+        // Row 2: 16,384 px OCR threshold readout + progress bar
+        let budget = NSTextField(labelWithString: "OCR 上限 16,384 px")
         budget.font = CapturePalette.mono(11, weight: .regular)
         budget.textColor = CapturePalette.parchmentSecondary
         budgetLabel = budget
@@ -906,7 +905,7 @@ final class ScrollCaptureController {
                                          lastFrameTop: state.lastFrameTop, frameHeight: frameHeight,
                                          dy: dy, paintTop: match.paintTop, paintBottom: match.paintBottom,
                                          direction: state.direction)
-        guard plan.canvasHeight <= maxHeight, plan.canvasHeight * frameWidth <= maxPixelCount else {
+        guard plan.canvasHeight > 0, plan.canvasHeight <= maxPixelCount / max(1, frameWidth) else {
             return .full(state)
         }
         var kept = canvasImage
@@ -970,14 +969,14 @@ final class ScrollCaptureController {
     func refreshPanelChrome(thumbnail: CGImage?, loupe: SeamLoupeSnapshot?) {
         let heightPx = canvasImage?.height ?? 0
         heightLabel?.stringValue = Self.formatPixels(heightPx)
-        budgetBar?.update(heightPx: heightPx, budgetPx: Self.historyHeightBudget)
+        budgetBar?.update(heightPx: heightPx, budgetPx: Self.ocrHeightBudget)
 
-        if heightPx > Self.historyHeightBudget {
-            budgetLabel?.stringValue = "超出 16,384 px 历史上限 · 建议保存"
-            budgetLabel?.textColor = CapturePalette.terracotta
+        if heightPx > Self.ocrHeightBudget {
+            budgetLabel?.stringValue = "已超 16,384 px · 跳过 OCR，仍入历史"
+            budgetLabel?.textColor = CapturePalette.amber
         } else {
-            let pct = Int(round(Double(heightPx) * 100.0 / Double(Self.historyHeightBudget)))
-            budgetLabel?.stringValue = "历史上限 16,384 px · \(pct)%"
+            let pct = Int(round(Double(heightPx) * 100.0 / Double(Self.ocrHeightBudget)))
+            budgetLabel?.stringValue = "OCR 上限 16,384 px · \(pct)%"
             budgetLabel?.textColor = CapturePalette.parchmentSecondary
         }
 

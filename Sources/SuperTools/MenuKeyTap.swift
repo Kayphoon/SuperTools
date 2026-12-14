@@ -16,14 +16,23 @@ import SuperCapture
 /// key passes through untouched.
 ///
 /// An active tap needs the Accessibility permission. Per the app's
-/// on-demand permission rule the tap never asks for it: it is installed only
-/// in standalone mode with permission already granted. It rechecks for
-/// revocation while running. Carbon stays registered as the primary path.
+/// on-demand permission rule the tap never asks for it: in standalone mode it
+/// installs once permission is already granted and quietly rechecks every few
+/// seconds so a later grant or revocation takes effect without a relaunch.
+/// Carbon stays registered as the primary path.
 @MainActor
 final class MenuKeyTap {
     var onCapture: (() -> Void)?
+    /// Fired when the periodic Accessibility check observes a change in trust
+    /// so open UI (such as the Permissions settings page) updates live.
+    var onTrustChange: ((Bool) -> Void)?
+    /// Returns true when the capture shortcut should still be swallowed even
+    /// while SuperTools is active (e.g. while its own status menu is open, so
+    /// the shortcut captures that menu instead of closing it via keyEquivalent).
+    var allowsInterceptWhileActive: (() -> Bool)?
     private var shortcut: NativeShortcut = .capture
     private var enabled = false
+    private var lastObservedTrust: Bool?
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var timer: Timer?
@@ -44,6 +53,7 @@ final class MenuKeyTap {
         } else {
             timer?.invalidate()
             timer = nil
+            lastObservedTrust = nil
             uninstall()
         }
     }
@@ -68,6 +78,14 @@ final class MenuKeyTap {
         keyCode == shortcut.keyCode && carbonModifiers(flags) == shortcut.modifiers
     }
 
+    /// Whether the tap should swallow a matched shortcut given SuperTools'
+    /// active state. Normally skipped while active so the settings shortcut
+    /// recorder sees the key, unless an exception (such as an open status menu)
+    /// is explicitly active.
+    nonisolated static func shouldIntercept(isAppActive: Bool, allowsWhileActive: Bool) -> Bool {
+        !isAppActive || allowsWhileActive
+    }
+
     // MARK: - Tap lifecycle
 
     private func startTimer() {
@@ -84,6 +102,8 @@ final class MenuKeyTap {
     private func reconcile() {
         guard enabled else { return }
         let trusted = AXIsProcessTrusted()
+        let trustChanged = lastObservedTrust != trusted
+        lastObservedTrust = trusted
         if trusted, port == nil {
             install()
         } else if !trusted, port != nil {
@@ -91,6 +111,9 @@ final class MenuKeyTap {
             uninstall()
         } else if let port, !CGEvent.tapIsEnabled(tap: port) {
             CGEvent.tapEnable(tap: port, enable: true)
+        }
+        if trustChanged {
+            onTrustChange?(trusted)
         }
     }
 
@@ -141,8 +164,12 @@ final class MenuKeyTap {
             let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
             guard Self.matches(keyCode: keyCode, flags: event.flags, shortcut: shortcut) else { return false }
             // SuperTools itself in front (settings window, shortcut recorder):
-            // leave the key to the Carbon hot key and the app's own handlers.
-            guard !NSApp.isActive else { return false }
+            // leave the key to the Carbon hot key and the app's own handlers,
+            // except while SuperTools' own status menu is open to be captured.
+            guard Self.shouldIntercept(isAppActive: NSApp.isActive,
+                                       allowsWhileActive: allowsInterceptWhileActive?() ?? false) else {
+                return false
+            }
             swallowedKeyCode = keyCode
             if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                 Diagnostics.log("menu tap: capture shortcut caught")

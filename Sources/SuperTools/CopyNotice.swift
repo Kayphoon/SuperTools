@@ -318,7 +318,7 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         let notice = Notice(
             leftText: "\(formattedHeight) px",
             rightText: failure == nil ? "未入历史" : "未复制",
-            expandedTitle: failure != nil ? "未复制 · 请另存为 PNG" : (heightPixels > 16_384 ? "已复制超长图（未入历史）" : "图片已复制，未加入历史"),
+            expandedTitle: failure != nil ? "未复制 · 请另存为 PNG" : "图片已复制，未加入历史",
             tone: .warning,
             lifecycle: .recoverable(6.0),
             preview: Preview(

@@ -118,18 +118,51 @@ struct ClipboardTests {
         }
     }
 
-    @Test func testClipboardLimitDecodesWithDefaultsAndClamping() throws {
+    @Test func testClipboardLimitDecodesWithDefaultsMigrationAndClamping() throws {
+        // Fresh/legacy empty config defaults to space mode (200 MB).
         let legacy = try JSONDecoder().decode(NativeSettings.self, from: Data("{}".utf8))
+        #expect(legacy.clipboardLimitMode == .space)
+        #expect(legacy.clipboardStorageLimitMB == ClipboardLimits.defaultStorageLimitMB)
         #expect(legacy.clipboardHistoryLimit == ClipboardLimits.defaultLimit)
+
+        // Legacy file with untouched default entry limit upgrades to space mode.
+        let untouchedDefault = try JSONDecoder().decode(
+            NativeSettings.self,
+            from: Data(#"{"clipboardHistoryLimit": 200}"#.utf8))
+        #expect(untouchedDefault.clipboardLimitMode == .space)
+
+        // Legacy file with a customized entry limit migrates into count mode so
+        // the user's chosen cap stays active.
+        let migratedCount = try JSONDecoder().decode(
+            NativeSettings.self,
+            from: Data(#"{"clipboardHistoryLimit": 500}"#.utf8))
+        #expect(migratedCount.clipboardLimitMode == .count)
+        #expect(migratedCount.clipboardHistoryLimit == 500)
+
         // The short-lived per-kind keys are ignored, not carried over.
         let perKind = try JSONDecoder().decode(
             NativeSettings.self,
             from: Data(#"{"clipboardImageLimit": 50, "clipboardTextLimit": 60}"#.utf8))
+        #expect(perKind.clipboardLimitMode == .space)
         #expect(perKind.clipboardHistoryLimit == ClipboardLimits.defaultLimit)
-        let custom = try JSONDecoder().decode(
+
+        // Out-of-range values clamp cleanly for both modes.
+        let clampedCount = try JSONDecoder().decode(
             NativeSettings.self,
-            from: Data(#"{"clipboardHistoryLimit": 5000}"#.utf8))
-        #expect(custom.clipboardHistoryLimit == ClipboardLimits.range.upperBound)
+            from: Data(#"{"clipboardLimitMode": "count", "clipboardHistoryLimit": 99999}"#.utf8))
+        #expect(clampedCount.clipboardLimitMode == .count)
+        #expect(clampedCount.clipboardHistoryLimit == ClipboardLimits.range.upperBound)
+
+        let clampedSpaceHigh = try JSONDecoder().decode(
+            NativeSettings.self,
+            from: Data(#"{"clipboardLimitMode": "space", "clipboardStorageLimitMB": 99999}"#.utf8))
+        #expect(clampedSpaceHigh.clipboardLimitMode == .space)
+        #expect(clampedSpaceHigh.clipboardStorageLimitMB == ClipboardLimits.storageRangeMB.upperBound)
+
+        let clampedSpaceLow = try JSONDecoder().decode(
+            NativeSettings.self,
+            from: Data(#"{"clipboardLimitMode": "space", "clipboardStorageLimitMB": 5}"#.utf8))
+        #expect(clampedSpaceLow.clipboardStorageLimitMB == ClipboardLimits.storageRangeMB.lowerBound)
     }
 
     @Test func testSensitivePasteboardsAreIgnoredIncludingMarkersOnAnotherItem() async throws {
@@ -171,7 +204,8 @@ struct ClipboardTests {
             #expect(store.entries.count == 0)
             let id = try monitor.copyImage(image())
             monitor.poll()
-            #expect(store.entries.map(\.id) == [try #require(id)])
+            let expectedID = try #require(id)
+            #expect(store.entries.map(\.id) == [expectedID])
             #expect(pasteboard.data(forType: .png) != nil)
         }
     }
@@ -186,7 +220,8 @@ struct ClipboardTests {
         }
         let store = try ClipboardStore(directory: directory)
         let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
-        let png = try #require(NSBitmapImageRep(cgImage: try image(7)).representation(using: .png, properties: [:]))
+        let sourceImage = try image(7)
+        let png = try #require(NSBitmapImageRep(cgImage: sourceImage).representation(using: .png, properties: [:]))
         pasteboard.clearContents()
         pasteboard.setData(png, forType: .png)
         monitor.poll()
@@ -223,15 +258,15 @@ struct ClipboardTests {
     }
 
     @MainActor
-    @Test(arguments: [16_384, 16_385, 24_000], [false, true])
-    func testScrollCopyReplacesOldContentBeyondHistoryLimit(height: Int, persist: Bool) async throws {
+    @Test(arguments: [16_384, 16_385, 24_000, 30_000], [false, true])
+    func testTallScrollCapturesCopyAndEnterHistoryWithoutHeightCap(height: Int, persist: Bool) async throws {
         let directory = temporaryDirectory()
         let pasteboard = NSPasteboard.withUniqueName()
         defer {
             pasteboard.releaseGlobally()
             cleanup(directory)
         }
-        let store = try ClipboardStore(directory: directory)
+        let store = try ClipboardStore(directory: directory, limitMode: .space)
         try store.setImagePersistenceEnabled(persist)
         try #require(pasteboard.setString("previous copy", forType: .string))
         let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
@@ -242,16 +277,22 @@ struct ClipboardTests {
         let decoded = try #require(NSBitmapImageRep(data: data))
         #expect(decoded.pixelsWide == source.width)
         #expect(decoded.pixelsHigh == height)
-        #expect(data == (try ImageDiskCache.pngData(source)))
+        let expectedData = try ImageDiskCache.pngData(source)
+        #expect(data == expectedData)
         monitor.poll()
         await monitor.drain()
-        #expect((id != nil) == (height <= 16_384))
-        #expect(store.entries.map(\.id) == [id].compactMap { $0 })
-        #expect(store.storageUsage().savedImageFiles == (persist && height <= 16_384 ? 1 : 0))
+        let entryID = try #require(id)
+        #expect(store.entries.map(\.id) == [entryID])
+        #expect(store.storageUsage().savedImageFiles == (persist ? 1 : 0))
     }
 
     @MainActor
-    @Test func testCopyRejectsImagesBeyondScrollBudgetBeforeClearingClipboard() async throws {
+    @Test func testCopyRejectsImagesBeyondWidthOrPixelBudgetBeforeClearingClipboard() async throws {
+        #expect(ClipboardLimits.allowsImage(width: 1_000, height: 64_000))
+        #expect(!ClipboardLimits.allowsImage(width: 1_000, height: 64_001))
+        #expect(!ClipboardLimits.allowsImage(width: 16_385, height: 10))
+        #expect(!ClipboardLimits.allowsImage(width: 0, height: 100))
+
         let directory = temporaryDirectory()
         let pasteboard = NSPasteboard.withUniqueName()
         defer {
@@ -261,7 +302,7 @@ struct ClipboardTests {
         let store = try ClipboardStore(directory: directory)
         try #require(pasteboard.setString("previous copy", forType: .string))
         let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
-        let source = try image(width: 40, height: 24_001)
+        let source = try image(width: 16_385, height: 4)
         await #expect(throws: ClipboardError.captureTooLarge) {
             try await monitor.copyImageInBackground(source)
         }
@@ -286,7 +327,8 @@ struct ClipboardTests {
         let source = try image(7)
         let id = try monitor.copyImage(source)
         #expect(id == nil)
-        #expect(pasteboard.data(forType: .png) == (try ImageDiskCache.pngData(source)))
+        let expectedData = try ImageDiskCache.pngData(source)
+        #expect(pasteboard.data(forType: .png) == expectedData)
         #expect(store.entries.isEmpty)
     }
 
@@ -331,7 +373,7 @@ struct ClipboardTests {
         #expect(store.entries.compactMap(\.text) == ["fresh", "external", "original"])
     }
 
-    @Test @MainActor func cacheExpiryAndDeletionLeaveVisionSiblingAlone() throws {
+    @Test @MainActor func cachedImagesDoNotExpireAfterSevenDaysAndDeletionLeavesVisionSiblingAlone() throws {
         let parent = temporaryDirectory()
         defer { cleanup(parent) }
         let vision = parent.appendingPathComponent("com.apple.e5rt.e5bundlecache")
@@ -339,22 +381,24 @@ struct ClipboardTests {
         let fm = FileManager.default
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         try Data([42]).write(to: vision)
-        let store = try ClipboardStore(directory: directory)
+        let store = try ClipboardStore(directory: directory, limitMode: .space)
         try store.setImagePersistenceEnabled(true)
-        try store.recordImage(image())
+        let id = try #require(try store.recordImage(image()))
         let file = try #require(store.entries.first?.imageURL)
         let index = directory.appendingPathComponent("history.json")
         for url in [directory, index, file] {
             let mode = try fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
             #expect(mode == (url == directory ? 0o700 : 0o600))
         }
+        // Backdate entry to 30 days ago: images no longer expire by age.
         var rows = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: index)) as? [[String: Any]])
-        rows[0]["createdAt"] = Date().timeIntervalSinceReferenceDate - 7 * 86400 - 1
+        rows[0]["createdAt"] = Date().timeIntervalSinceReferenceDate - 30 * 86400
         try JSONSerialization.data(withJSONObject: rows).write(to: index)
-        let reopened = try ClipboardStore(directory: directory)
-        #expect(reopened.entries.isEmpty)
-        #expect(!fm.fileExists(atPath: file.path))
+        let reopened = try ClipboardStore(directory: directory, limitMode: .space)
+        #expect(reopened.entries.map(\.id) == [id])
+        #expect(fm.fileExists(atPath: file.path))
         try reopened.setImagePersistenceEnabled(false)
+        #expect(!fm.fileExists(atPath: directory.path))
         #expect(try Data(contentsOf: vision) == Data([42]))
     }
 
@@ -449,23 +493,83 @@ struct ClipboardTests {
         }
     }
 
-    @Test func testCacheBudgetEvictsActualLargeOriginals() async throws {
+    @Test func testSpaceModeEvictsOldestImagesPreferentiallyAndRespectsDynamicBudget() async throws {
         try await MainActor.run {
             let directory = temporaryDirectory()
             defer { cleanup(directory) }
-            let store = try ClipboardStore(directory: directory)
+            let store = try ClipboardStore(directory: directory, limitMode: .space, storageLimitMB: 50)
             try store.setImagePersistenceEnabled(true)
-            let first = try #require(try store.recordImage(image()))
-            let path = try #require(store.entries.first?.imageURL)
-            // Simulate a previously cached high-entropy PNG's disk cost. The
-            // production byte accounting, not compression in a fixture, owns eviction.
-            let file = try FileHandle(forWritingTo: path)
-            try file.truncate(atOffset: UInt64(43 * 1024 * 1024))
+            let oldText = try #require(store.recordText("keep this older text"))
+            let first = try #require(try store.recordImage(image(1)))
+            let firstPath = try #require(store.entries.first(where: { $0.id == first })?.imageURL)
+            // 45 MB fits inside a 50 MB budget without the old fixed 8 MiB index waste.
+            let file = try FileHandle(forWritingTo: firstPath)
+            try file.truncate(atOffset: 45_000_000)
             try file.close()
-            try store.recordImage(image(100))
+            let second = try #require(try store.recordImage(image(2)))
+            #expect(store.entries.contains { $0.id == first })
+            #expect(store.entries.contains { $0.id == second })
+
+            // Push directory past 50 MB: oldest saved image is evicted while older text survives.
+            let secondPath = try #require(store.entries.first(where: { $0.id == second })?.imageURL)
+            let file2 = try FileHandle(forWritingTo: secondPath)
+            try file2.truncate(atOffset: 10_000_000)
+            try file2.close()
+            let third = try #require(try store.recordImage(image(3)))
             #expect(!store.entries.contains { $0.id == first })
-            #expect(!FileManager.default.fileExists(atPath: path.path))
+            #expect(!FileManager.default.fileExists(atPath: firstPath.path))
+            #expect(store.entries.contains { $0.id == oldText })
+            #expect(store.entries.contains { $0.id == second })
+            #expect(store.entries.contains { $0.id == third })
             #expect(try ImageDiskCache(directory: directory).bytes() <= 50_000_000)
+
+            // Switching modes or lowering storageLimitMB trims immediately.
+            try store.setLimits(mode: .space, historyLimit: 200, storageLimitMB: 200)
+            #expect(store.storageUsage().diskLimitBytes == 200_000_000)
+            let file3 = try FileHandle(forWritingTo: secondPath)
+            try file3.truncate(atOffset: 60_000_000)
+            try file3.close()
+            try store.setLimits(mode: .space, historyLimit: 200, storageLimitMB: 50)
+            #expect(!store.entries.contains { $0.id == second })
+            #expect(!FileManager.default.fileExists(atPath: secondPath.path))
+            #expect(store.entries.contains { $0.id == oldText })
+            #expect(try ImageDiskCache(directory: directory).bytes() <= 50_000_000)
+        }
+    }
+
+    @Test func testMemoryOnlySpaceModeEvictsOldestImagesBeforeTextWithoutTouchingDisk() async throws {
+        try await MainActor.run {
+            let directory = temporaryDirectory()
+            defer { cleanup(directory) }
+            let store = try ClipboardStore(directory: directory, limitMode: .space, storageLimitMB: 200)
+            // Effective memory cap in space mode is capped at 64 MB by default.
+            #expect(store.effectiveMemoryByteLimit == ClipboardLimits.memorySpaceCeilingBytes)
+            // Use a small override to test boundary eviction deterministically.
+            store.memoryByteLimitOverride = 70_000
+            let textID = try #require(store.recordText("small note"))
+            let img1 = try #require(try store.recordImage(image(1, width: 512, height: 512)))
+            // One 128x128 RGBA thumbnail is ~65.5 KiB; adding a second pushes over 70 KB.
+            let img2 = try #require(try store.recordImage(image(2, width: 512, height: 512)))
+            #expect(!store.entries.contains { $0.id == img1 })
+            #expect(store.entries.contains { $0.id == img2 })
+            #expect(store.entries.contains { $0.id == textID })
+            #expect(!FileManager.default.fileExists(atPath: directory.path))
+        }
+    }
+
+    @Test func testOversizedSingleImageIsRejectedWithoutEvictingExistingHistory() async throws {
+        try await MainActor.run {
+            let directory = temporaryDirectory()
+            defer { cleanup(directory) }
+            let store = try ClipboardStore(directory: directory, limitMode: .space, storageLimitMB: 50)
+            try store.setImagePersistenceEnabled(true)
+            let existing = try #require(try store.recordImage(image(1)))
+            let fakeOversizedPNG = Data(count: 26_000_000) // > 50 MB / 2
+            let prepared = try ClipboardStore.prepare(image(2), png: fakeOversizedPNG)
+            #expect(throws: ClipboardError.imageTooLarge) {
+                try store.recordImage(prepared)
+            }
+            #expect(store.entries.map(\.id) == [existing])
         }
     }
 

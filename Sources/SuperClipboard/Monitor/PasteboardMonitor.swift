@@ -47,7 +47,7 @@ public final class PasteboardMonitor {
         // Never read every item's full-resolution image into a queue.
         for type in [NSPasteboard.PasteboardType.png, .tiff] {
             if let data = pasteboard.data(forType: type) {
-                guard data.count <= ImageDiskCache.byteLimit else { return }
+                guard data.count <= ClipboardLimits.maxSingleImageBytes else { return }
                 // Decoding, hashing and thumbnailing a large picture takes tens to
                 // hundreds of milliseconds, so it runs off the main thread; the
                 // record lands on the main actor in copy order (see `enqueue`).
@@ -108,8 +108,7 @@ public final class PasteboardMonitor {
     private typealias ImageCopy = (png: Data, history: ClipboardStore.PreparedImage?)
 
     private nonisolated static func prepareCopy(_ image: CGImage) throws -> ImageCopy {
-        // ScrollCaptureController can produce taller images than history accepts.
-        guard ClipboardLimits.allowsImage(width: image.width, height: image.height, maxHeight: 24_000) else {
+        guard ClipboardLimits.allowsImage(width: image.width, height: image.height) else {
             throw ClipboardError.captureTooLarge
         }
         let png = try ImageDiskCache.pngData(image)

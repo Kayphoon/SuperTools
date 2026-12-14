@@ -2,13 +2,15 @@ import Foundation
 import Vision
 import CoreGraphics
 
-public enum OCRFailure: LocalizedError {
+public enum OCRFailure: LocalizedError, Equatable {
     case empty
+    case imageTooTall
     case recognizerFailed(code: Int)
 
     public var errorDescription: String? {
         switch self {
         case .empty: return "选区中未识别到文字，剪贴板未改变。"
+        case .imageTooTall: return "图片高度超过 16,384 px，已跳过文字识别。"
         case .recognizerFailed(let code): return "文字识别失败（错误码 \(code)），请重试。"
         }
     }
@@ -17,6 +19,14 @@ public enum OCRFailure: LocalizedError {
 // An actor serializes expensive Vision work; the host accepts only one image job
 // at a time, so full-resolution images cannot accumulate behind this actor.
 public actor OCRService {
+    /// Vision's whole-image text detector misses normal body text on ultra-tall
+    /// scroll captures, so images taller than 16,384 px skip OCR directly.
+    public static let maxImageHeight = 16_384
+
+    public static func allows(_ image: CGImage) -> Bool {
+        image.height > 0 && image.height <= maxImageHeight
+    }
+
     /// Vision loads its recogniser and language model on the first request of the
     /// process and keeps them resident afterwards, so the host can tell a slow
     /// first capture apart from a broken one.
@@ -28,6 +38,7 @@ public actor OCRService {
 
     public func recognize(_ image: CGImage) async throws -> String {
         try Task.checkCancellation()
+        guard Self.allows(image) else { throw OCRFailure.imageTooTall }
         let request = VNRecognizeTextRequest()
         // `.fast` is not an option here: on a full-resolution screenshot it turns
         // Chinese into gibberish (measured 315 nonsense chars against 834 correct

@@ -441,4 +441,17 @@ struct CaptureRedesignTests {
         #expect(fullWidth.side == .insideRight)
         #expect(fullWidth.frame.maxX <= display.maxX - 8)
     }
+
+    @Test func testOCRServiceSkipsImagesTallerThan16384WithoutLoadingModel() async throws {
+        let exactLimit = try makeTestImage(width: 16, height: OCRService.maxImageHeight)
+        let tooTall = try makeTestImage(width: 16, height: OCRService.maxImageHeight + 1)
+        #expect(OCRService.allows(exactLimit))
+        #expect(!OCRService.allows(tooTall))
+
+        let service = OCRService()
+        await #expect(throws: OCRFailure.imageTooTall) {
+            try await service.recognize(tooTall)
+        }
+        #expect(await service.isPrepared == false)
+    }
 }

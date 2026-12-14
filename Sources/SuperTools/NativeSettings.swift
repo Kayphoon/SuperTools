@@ -100,10 +100,13 @@ struct NativeSettings: Codable, Equatable {
     var captureShortcut: NativeShortcut = .capture
     var historyShortcut: NativeShortcut = .history
     var imagePersistenceEnabled = false
-    /// The one history cap shown in the clipboard settings page (images and
-    /// texts counted together); the store clamps with the same range, so it
-    /// can never exceed it in effect. The short-lived per-kind keys from the
-    /// first cut of this feature are ignored on decode.
+    /// Active retention policy for clipboard history: limit by storage space
+    /// (default for new installs) or by total entry count.
+    var clipboardLimitMode: ClipboardLimitMode = .space
+    /// Storage cap in decimal MB (50–4096, default 200) used when `clipboardLimitMode == .space`.
+    var clipboardStorageLimitMB = ClipboardLimits.defaultStorageLimitMB
+    /// Entry-count cap (20–5000, default 200, images and texts counted together)
+    /// used when `clipboardLimitMode == .count`.
     var clipboardHistoryLimit = ClipboardLimits.defaultLimit
     var imageKey: ActionKey = .imageDefault
     var textKey: ActionKey = .textDefault
@@ -142,7 +145,8 @@ struct NativeSettings: Codable, Equatable {
     // New fields must stay optional so a settings.json written by an older build
     // still loads instead of throwing away the user's hotkeys.
     private enum CodingKeys: String, CodingKey {
-        case captureShortcut, historyShortcut, imagePersistenceEnabled, clipboardHistoryLimit,
+        case captureShortcut, historyShortcut, imagePersistenceEnabled,
+             clipboardLimitMode, clipboardStorageLimitMB, clipboardHistoryLimit,
              imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates
     }
 
@@ -151,6 +155,8 @@ struct NativeSettings: Codable, Equatable {
     init(captureShortcut: NativeShortcut = .capture,
          historyShortcut: NativeShortcut = .history,
          imagePersistenceEnabled: Bool = false,
+         clipboardLimitMode: ClipboardLimitMode = .space,
+         clipboardStorageLimitMB: Int = ClipboardLimits.defaultStorageLimitMB,
          clipboardHistoryLimit: Int = ClipboardLimits.defaultLimit,
          imageKey: ActionKey = .imageDefault,
          textKey: ActionKey = .textDefault,
@@ -162,6 +168,8 @@ struct NativeSettings: Codable, Equatable {
         self.captureShortcut = captureShortcut
         self.historyShortcut = historyShortcut
         self.imagePersistenceEnabled = imagePersistenceEnabled
+        self.clipboardLimitMode = clipboardLimitMode
+        self.clipboardStorageLimitMB = ClipboardLimits.clampedStorageMB(clipboardStorageLimitMB)
         self.clipboardHistoryLimit = ClipboardLimits.clamped(clipboardHistoryLimit)
         self.imageKey = imageKey
         self.textKey = textKey
@@ -177,8 +185,20 @@ struct NativeSettings: Codable, Equatable {
         captureShortcut = try container.decodeIfPresent(NativeShortcut.self, forKey: .captureShortcut) ?? .capture
         historyShortcut = try container.decodeIfPresent(NativeShortcut.self, forKey: .historyShortcut) ?? .history
         imagePersistenceEnabled = try container.decodeIfPresent(Bool.self, forKey: .imagePersistenceEnabled) ?? false
-        clipboardHistoryLimit = ClipboardLimits.clamped(
-            try container.decodeIfPresent(Int.self, forKey: .clipboardHistoryLimit) ?? ClipboardLimits.defaultLimit)
+        let decodedMode = try container.decodeIfPresent(ClipboardLimitMode.self, forKey: .clipboardLimitMode)
+        let decodedHistoryLimit = try container.decodeIfPresent(Int.self, forKey: .clipboardHistoryLimit)
+        let decodedStorageLimitMB = try container.decodeIfPresent(Int.self, forKey: .clipboardStorageLimitMB)
+        clipboardHistoryLimit = ClipboardLimits.clamped(decodedHistoryLimit ?? ClipboardLimits.defaultLimit)
+        clipboardStorageLimitMB = ClipboardLimits.clampedStorageMB(
+            decodedStorageLimitMB ?? ClipboardLimits.defaultStorageLimitMB)
+        if let decodedMode {
+            clipboardLimitMode = decodedMode
+        } else if let decodedHistoryLimit, decodedHistoryLimit != ClipboardLimits.defaultLimit {
+            // Preserve customized entry-count caps from earlier versions on upgrade.
+            clipboardLimitMode = .count
+        } else {
+            clipboardLimitMode = .space
+        }
         imageKey = try container.decodeIfPresent(ActionKey.self, forKey: .imageKey) ?? .imageDefault
         textKey = try container.decodeIfPresent(ActionKey.self, forKey: .textKey) ?? .textDefault
         pasteOnSelect = try container.decodeIfPresent(Bool.self, forKey: .pasteOnSelect) ?? false

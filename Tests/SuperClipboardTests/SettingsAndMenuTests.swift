@@ -17,13 +17,14 @@ struct SettingsAndMenuTests {
         #expect(message.hasSuffix("。"))
     }
 
-    @Test @MainActor func statusMenuUpdatesPermissionAndRetainsTheFiveActions() {
+    @Test @MainActor func statusMenuUpdatesPermissionAndRetainsActions() {
         let delegate = CaptureAppDelegate()
-        let menu = delegate.makeStatusMenu()
-        let titles = ["框选 / 窗口截图", "剪贴板历史", "清空历史…", "偏好设置…", "退出 SuperTools"]
+        let menu = delegate.makeStatusMenu(includeUpdates: true)
+        let titles = ["框选 / 窗口截图", "剪贴板历史", "清空历史…", "偏好设置…", "检查更新…", "退出 SuperTools"]
         let permission = "打开屏幕录制权限设置…"
         var settings = NativeSettings()
 
+        #expect(!menu.autoenablesItems)
         delegate.refreshStatusMenu(menu, settings: settings, hasScreenAccess: true)
         #expect(menu.items.map(\.title) == titles)
         #expect(menu.items.allSatisfy { $0.target === delegate && $0.action != nil })
@@ -32,9 +33,23 @@ struct SettingsAndMenuTests {
         #expect(menu.item(withTitle: titles[0])?.keyEquivalentModifierMask == [.command, .shift])
         #expect(menu.item(withTitle: titles[1])?.keyEquivalentModifierMask == [.command, .shift])
         #expect(menu.item(withTitle: titles[3])?.keyEquivalent == ",")
-        #expect(menu.item(withTitle: titles[4])?.keyEquivalent == "q")
+        #expect(menu.item(withTitle: titles[5])?.keyEquivalent == "q")
         #expect(menu.item(withTitle: titles[3])?.keyEquivalentModifierMask == .command)
-        #expect(menu.item(withTitle: titles[4])?.keyEquivalentModifierMask == .command)
+        #expect(menu.item(withTitle: titles[5])?.keyEquivalentModifierMask == .command)
+
+        let updateItem = menu.items[4]
+        delegate.applyUpdateState(.checking)
+        #expect(updateItem.title == "正在检查更新…")
+        #expect(!updateItem.isEnabled)
+        delegate.applyUpdateState(.available("0.2.0"))
+        #expect(updateItem.title == "下载新版本 0.2.0…")
+        #expect(updateItem.isEnabled)
+        delegate.applyUpdateState(.ready("0.2.0"))
+        #expect(updateItem.title == "新版本 0.2.0 将自动安装")
+        #expect(!updateItem.isEnabled)
+        delegate.applyUpdateState(.idle)
+        #expect(updateItem.title == "检查更新…")
+        #expect(updateItem.isEnabled)
 
         settings.captureShortcut = NativeShortcut(keyCode: 48, modifierFlags: [.control, .option])
         settings.historyShortcut = NativeShortcut(keyCode: 49, modifierFlags: [.control, .shift])
@@ -49,29 +64,119 @@ struct SettingsAndMenuTests {
 
         delegate.refreshStatusMenu(menu, settings: settings, hasScreenAccess: true)
         #expect(menu.items.map(\.title) == titles)
+
+        let hostedMenu = delegate.makeStatusMenu(includeUpdates: false)
+        #expect(hostedMenu.items.map(\.title) == ["框选 / 窗口截图", "剪贴板历史", "清空历史…", "偏好设置…", "退出 SuperTools"])
     }
 
-    @Test @MainActor func menuTapRequiresRegisteredKeysAndTrust() {
-        #expect(CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: true,
-                                                         isTrusted: true))
-        #expect(!CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: true,
-                                                          isTrusted: false))
-        #expect(!CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: false,
-                                                          isTrusted: true))
+    @Test @MainActor func menuTapRequiresStandaloneRegisteredKeys() {
+        #expect(CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: true))
+        #expect(!CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: false, hotKeysRegistered: false))
+        #expect(!CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: true, hotKeysRegistered: true))
+        #expect(!CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: true, hotKeysRegistered: false))
     }
 
-    @Test @MainActor func hostedModeLeavesTheTapOffWithoutCheckingTrust() {
-        func trustLookup() -> Bool {
-            Issue.record("托管模式不应查询事件监听权限")
-            return true
+    @Test @MainActor func statusMenuDelegateTracksOpenState() {
+        let delegate = CaptureAppDelegate()
+        let menu = delegate.makeStatusMenu()
+        #expect(!delegate.isStatusMenuOpen)
+        delegate.menuWillOpen(menu)
+        #expect(delegate.isStatusMenuOpen)
+        delegate.menuDidClose(menu)
+        #expect(!delegate.isStatusMenuOpen)
+    }
+
+    @Test @MainActor func permissionsSectionManagesScreenRecordingAccessibilityAndLaunchAtLogin() throws {
+        func findView<T: NSView>(id: String, as type: T.Type, in view: NSView) -> T? {
+            if let match = view as? T, match.accessibilityIdentifier() == id { return match }
+            for subview in view.subviews {
+                if let match = findView(id: id, as: type, in: subview) { return match }
+            }
+            return nil
         }
 
-        let defaults = CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: true, hotKeysRegistered: false,
-                                                                isTrusted: trustLookup())
-        let requested = CaptureAppDelegate.shouldEnableMenuKeyTap(isHosted: true, hotKeysRegistered: true,
-                                                                 isTrusted: trustLookup())
-        #expect(!defaults)
-        #expect(!requested)
+        func collectLabels(in view: NSView) -> [String] {
+            var texts: [String] = []
+            if let field = view as? NSTextField, !field.stringValue.isEmpty {
+                texts.append(field.stringValue)
+            }
+            for subview in view.subviews {
+                texts.append(contentsOf: collectLabels(in: subview))
+            }
+            return texts
+        }
+
+        var screenGranted = false
+        var axTrusted = false
+        var loginStatus: LaunchAtLoginStatus = .disabled
+        var screenRequests = 0
+        var axRequests = 0
+        var loginToggles: [Bool] = []
+        var loginSettingsOpened = 0
+
+        let standalone = SettingsPanel(settings: NativeSettings(), isHosted: false)
+        standalone.screenRecordingStatusProvider = { screenGranted }
+        standalone.accessibilityStatusProvider = { axTrusted }
+        standalone.launchAtLoginStatus = { loginStatus }
+        standalone.onRequestScreenRecordingPermission = { screenRequests += 1 }
+        standalone.onRequestAccessibilityPermission = { axRequests += 1 }
+        standalone.onToggleLaunchAtLogin = { enabled in
+            loginToggles.append(enabled)
+            loginStatus = enabled ? .enabled : .disabled
+        }
+        standalone.onOpenLoginItemsSettings = { loginSettingsOpened += 1 }
+        standalone.selectPermissionsSection()
+
+        let root = try #require(standalone.window?.contentView)
+        let screenButton = try #require(findView(id: "permission.screenRecording.action", as: NSButton.self, in: root))
+        let axButton = try #require(findView(id: "permission.accessibility.action", as: NSButton.self, in: root))
+        let loginSettingsButton = try #require(findView(id: "permission.launchAtLogin.settings", as: NSButton.self, in: root))
+        let loginSwitch = try #require(findView(id: "permission.launchAtLogin.switch", as: NSSwitch.self, in: root))
+
+        #expect(!screenButton.isHidden)
+        #expect(!axButton.isHidden)
+        #expect(loginSettingsButton.isHidden)
+        #expect(loginSwitch.state == .off)
+
+        screenButton.performClick(nil)
+        axButton.performClick(nil)
+        #expect(screenRequests == 1)
+        #expect(axRequests == 1)
+
+        screenGranted = true
+        axTrusted = true
+        loginStatus = .enabled
+        standalone.refreshPermissions()
+        #expect(screenButton.isHidden)
+        #expect(axButton.isHidden)
+        #expect(loginSettingsButton.isHidden)
+        #expect(loginSwitch.state == .on)
+
+        loginStatus = .requiresApproval
+        standalone.refreshLaunchAtLogin()
+        #expect(!loginSettingsButton.isHidden)
+        #expect(loginSwitch.state == .off)
+        #expect(collectLabels(in: root).contains { $0.contains("等待系统批准") })
+        loginSettingsButton.performClick(nil)
+        #expect(loginSettingsOpened == 1)
+
+        loginSwitch.performClick(nil)
+        #expect(loginToggles == [true])
+        #expect(loginStatus == .enabled)
+        #expect(loginSwitch.state == .on)
+
+        let hosted = SettingsPanel(settings: NativeSettings(), isHosted: true)
+        hosted.selectPermissionsSection()
+        let hostedRoot = try #require(hosted.window?.contentView)
+        let hostedAxButton = try #require(findView(id: "permission.accessibility.action", as: NSButton.self, in: hostedRoot))
+        hosted.refreshAccessibilityPermission(isTrusted: {
+            Issue.record("托管模式不应查询辅助功能权限")
+            return false
+        }())
+        #expect(hostedAxButton.isHidden)
+        #expect(findView(id: "permission.launchAtLogin.switch", as: NSSwitch.self, in: hostedRoot) == nil)
+        let hostedLabels = collectLabels(in: hostedRoot)
+        #expect(hostedLabels.filter { $0 == "由宿主管理" }.count >= 2)
     }
 
     @Test @MainActor func reservedShortcutsPreserveOtherSettings() throws {
@@ -131,5 +236,250 @@ struct SettingsAndMenuTests {
         let labels = collectLabels(in: root)
         #expect(labels.contains { $0.contains("截图、标注、文字识别与剪贴板历史") })
         #expect(!labels.contains { $0.localizedCaseInsensitiveContains("Kami") || $0.contains("取自") })
+        #expect(labels.contains("权限"))
+        #expect(labels.contains("屏幕录制"))
+        #expect(labels.contains("辅助功能"))
+        #expect(labels.contains("开机自启动"))
+    }
+
+    @Test @MainActor func reopenOpensSettingsAndRestoresHiddenMenuBarIcon() throws {
+        let delegate = CaptureAppDelegate()
+        #expect(!delegate.handleReopen(isHosted: false))
+
+        let panel = SettingsPanel(settings: NativeSettings(hideMenuBarIcon: true))
+        defer { panel.close() }
+        delegate.settings = NativeSettings(hideMenuBarIcon: true)
+        delegate.settingsPanel = panel
+
+        #expect(!delegate.handleReopen(isHosted: true))
+        #expect(delegate.settings.hideMenuBarIcon)
+        #expect(panel.window?.isVisible == false)
+
+        #expect(delegate.handleReopen(isHosted: false))
+        #expect(!delegate.settings.hideMenuBarIcon)
+        #expect(panel.window?.isVisible == true)
+    }
+
+    @Test func launchAtLoginControllerHandlesBundleApprovalAndToggle() throws {
+        var registerCalls = 0
+        var unregisterCalls = 0
+        var openSettingsCalls = 0
+
+        let nonBundle = LaunchAtLoginController(
+            isAppBundle: { false },
+            readStatus: { .disabled },
+            register: { registerCalls += 1 },
+            unregister: { unregisterCalls += 1 },
+            openSettings: { openSettingsCalls += 1 }
+        )
+        #expect(nonBundle.status == .unavailable)
+        #expect(throws: LaunchAtLoginError.appBundleRequired) {
+            try nonBundle.setEnabled(true)
+        }
+        #expect(registerCalls == 0)
+
+        var current: LaunchAtLoginStatus = .disabled
+        let controller = LaunchAtLoginController(
+            isAppBundle: { true },
+            readStatus: { current },
+            register: {
+                registerCalls += 1
+                current = .enabled
+            },
+            unregister: {
+                unregisterCalls += 1
+                current = .disabled
+            },
+            openSettings: { openSettingsCalls += 1 }
+        )
+
+        let disabledAgain = try controller.setEnabled(false)
+        #expect(disabledAgain == .disabled)
+        #expect(unregisterCalls == 0)
+        let enabled = try controller.setEnabled(true)
+        #expect(enabled == .enabled)
+        #expect(registerCalls == 1)
+        let disabled = try controller.setEnabled(false)
+        #expect(disabled == .disabled)
+        #expect(unregisterCalls == 1)
+
+        var approvalState: LaunchAtLoginStatus = .disabled
+        let approvalController = LaunchAtLoginController(
+            isAppBundle: { true },
+            readStatus: { approvalState },
+            register: {
+                approvalState = .requiresApproval
+                throw NSError(domain: "SMAppServiceErrorDomain", code: 1)
+            },
+            unregister: { approvalState = .disabled },
+            openSettings: { openSettingsCalls += 1 }
+        )
+        #expect(throws: LaunchAtLoginError.requiresApproval) {
+            try approvalController.setEnabled(true)
+        }
+        #expect(openSettingsCalls == 1)
+        #expect(throws: LaunchAtLoginError.requiresApproval) {
+            try approvalController.setEnabled(true)
+        }
+        #expect(openSettingsCalls == 2)
+    }
+
+    @Test @MainActor func initialPermissionsSetupRunsOnceAndRequestsMissingPermissions() {
+        var events: [String] = []
+        var completed = false
+
+        let setup = InitialPermissionsSetup(
+            isHosted: { false },
+            isRunningTests: { false },
+            isAppBundle: { true },
+            isCompleted: { completed },
+            markCompleted: {
+                completed = true
+                events.append("markCompleted")
+            },
+            activateApp: { events.append("activate") },
+            hasScreenRecordingAccess: { false },
+            requestScreenRecordingAccess: {
+                events.append("screenRecording")
+                return false
+            },
+            hasAccessibilityAccess: { false },
+            requestAccessibilityAccess: { events.append("accessibility") },
+            enableLaunchAtLogin: {
+                events.append("launchAtLogin")
+                return .enabled
+            },
+            onFinish: { events.append("finish") }
+        )
+
+        let first = setup.runIfNeeded()
+        #expect(first == .init(skipped: false, attemptedLaunchAtLogin: true,
+                               requestedScreenRecording: true, requestedAccessibility: true))
+        #expect(events == ["markCompleted", "launchAtLogin", "activate", "screenRecording", "accessibility", "finish"])
+
+        let second = setup.runIfNeeded()
+        #expect(second == .init(skipped: true, attemptedLaunchAtLogin: false,
+                                requestedScreenRecording: false, requestedAccessibility: false))
+        #expect(events.count == 6)
+    }
+
+    @Test @MainActor func initialPermissionsSetupSkipsGrantedPromptsAndContinuesAfterLoginItemFailure() {
+        var activated = 0
+        var screenRequests = 0
+        var axRequests = 0
+        var completed = false
+
+        let alreadyGranted = InitialPermissionsSetup(
+            isHosted: { false },
+            isRunningTests: { false },
+            isAppBundle: { true },
+            isCompleted: { completed },
+            markCompleted: { completed = true },
+            activateApp: { activated += 1 },
+            hasScreenRecordingAccess: { true },
+            requestScreenRecordingAccess: { screenRequests += 1; return true },
+            hasAccessibilityAccess: { true },
+            requestAccessibilityAccess: { axRequests += 1 },
+            enableLaunchAtLogin: { .enabled },
+            onFinish: {}
+        )
+        let grantedResult = alreadyGranted.runIfNeeded()
+        #expect(grantedResult == .init(skipped: false, attemptedLaunchAtLogin: true,
+                                       requestedScreenRecording: false, requestedAccessibility: false))
+        #expect(activated == 0)
+        #expect(screenRequests == 0)
+        #expect(axRequests == 0)
+
+        completed = false
+        let loginFails = InitialPermissionsSetup(
+            isHosted: { false },
+            isRunningTests: { false },
+            isAppBundle: { true },
+            isCompleted: { completed },
+            markCompleted: { completed = true },
+            activateApp: { activated += 1 },
+            hasScreenRecordingAccess: { false },
+            requestScreenRecordingAccess: { screenRequests += 1; return false },
+            hasAccessibilityAccess: { false },
+            requestAccessibilityAccess: { axRequests += 1 },
+            enableLaunchAtLogin: { throw LaunchAtLoginError.requiresApproval },
+            onFinish: {}
+        )
+        let failedLoginResult = loginFails.runIfNeeded()
+        #expect(failedLoginResult == .init(skipped: false, attemptedLaunchAtLogin: true,
+                                           requestedScreenRecording: true, requestedAccessibility: true))
+        #expect(activated == 1)
+        #expect(screenRequests == 1)
+        #expect(axRequests == 1)
+        #expect(completed)
+    }
+
+    @Test @MainActor func initialPermissionsSetupSkipsHostedTestsAndNonBundleRuns() {
+        let cases: [(hosted: Bool, tests: Bool, bundle: Bool)] = [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false)
+        ]
+        for guardCase in cases {
+            var sideEffects = 0
+            let setup = InitialPermissionsSetup(
+                isHosted: { guardCase.hosted },
+                isRunningTests: { guardCase.tests },
+                isAppBundle: { guardCase.bundle },
+                isCompleted: { false },
+                markCompleted: { sideEffects += 1 },
+                activateApp: { sideEffects += 1 },
+                hasScreenRecordingAccess: { sideEffects += 1; return false },
+                requestScreenRecordingAccess: { sideEffects += 1; return false },
+                hasAccessibilityAccess: { sideEffects += 1; return false },
+                requestAccessibilityAccess: { sideEffects += 1 },
+                enableLaunchAtLogin: { sideEffects += 1; return .enabled },
+                onFinish: { sideEffects += 1 }
+            )
+            #expect(setup.runIfNeeded().skipped)
+            #expect(sideEffects == 0)
+        }
+
+        // Verify the live configuration also skips inside `swift test`.
+        let suiteName = "com.supertools.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let live = InitialPermissionsSetup.live(isHosted: { false }, launchAtLogin: .live, defaults: defaults)
+        #expect(live.runIfNeeded().skipped)
+        #expect(!defaults.bool(forKey: InitialPermissionsSetup.completedKey))
+    }
+
+    @Test @MainActor func settingsPanelSwitchesLimitModesAndClampsDirectNumericEdits() throws {
+        var applied: [NativeSettings] = []
+        let initial = NativeSettings(
+            imagePersistenceEnabled: true,
+            clipboardLimitMode: .space,
+            clipboardStorageLimitMB: 200,
+            clipboardHistoryLimit: 200
+        )
+        let panel = SettingsPanel(settings: initial)
+        panel.onApply = { updated in applied.append(updated) }
+        panel.selectClipboardSection()
+
+        panel.commitLimitText("350")
+        #expect(applied.last?.clipboardLimitMode == .space)
+        #expect(applied.last?.clipboardStorageLimitMB == 350)
+
+        panel.commitLimitText("99999999999999999999999")
+        #expect(applied.last?.clipboardStorageLimitMB == 4096)
+
+        let countBeforeInvalid = applied.count
+        panel.commitLimitText("abc")
+        #expect(applied.count == countBeforeInvalid)
+
+        panel.applyLimitMode(.count)
+        #expect(applied.last?.clipboardLimitMode == .count)
+        #expect(applied.last?.clipboardStorageLimitMB == 4096)
+
+        panel.commitLimitText("1500")
+        #expect(applied.last?.clipboardHistoryLimit == 1500)
+
+        panel.commitLimitText("5")
+        #expect(applied.last?.clipboardHistoryLimit == 20)
     }
 }

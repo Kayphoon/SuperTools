@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import QuartzCore
 import SuperCapture
 import SuperClipboard
@@ -10,15 +11,16 @@ import SuperClipboard
 /// `present(with:)`, `update(settings:)`, `onApply`, `close()`. All settings
 /// still live in `NativeSettings`; this file is presentation only.
 @MainActor
-final class SettingsPanel: NSWindowController, NSWindowDelegate {
+final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     private enum Section: Int, CaseIterable {
-        case general, shortcuts, clipboard, about
+        case general, shortcuts, clipboard, permissions, about
 
         var title: String {
             switch self {
             case .general: return "通用"
             case .shortcuts: return "快捷键"
             case .clipboard: return "剪贴板"
+            case .permissions: return "权限"
             case .about: return "关于"
             }
         }
@@ -28,15 +30,17 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
             case .general: return "gearshape"
             case .shortcuts: return "keyboard"
             case .clipboard: return "doc.on.clipboard"
+            case .permissions: return "lock.shield"
             case .about: return "info.circle"
             }
         }
 
         var subtitle: String {
             switch self {
-            case .general: return "菜单栏图标与选中历史后的行为。"
+            case .general: return "菜单栏图标、历史粘贴与自动更新。"
             case .shortcuts: return "全局快捷键与截图后的确认键，都可以重新录制。"
-            case .clipboard: return "图片历史的磁盘缓存。默认关闭，历史只留在内存里。"
+            case .clipboard: return "图片原图缓存与历史上限设置。"
+            case .permissions: return "屏幕录制、辅助功能与开机自启动。"
             case .about: return ""
             }
         }
@@ -78,9 +82,10 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     /// Layer-backed view whose fill/stroke are re-resolved in `updateLayer`,
     /// so the dynamic Kami colors follow light/dark appearance changes
     /// instead of freezing at the value they had when first set.
-    private final class PaperView: NSView {
+    private class PaperView: NSView {
         var fill: NSColor = .clear { didSet { needsDisplay = true } }
         var stroke: NSColor? { didSet { needsDisplay = true } }
+        var strokeWidth: CGFloat = 1 { didSet { needsDisplay = true } }
         var corner: CGFloat = 0 { didSet { needsDisplay = true } }
         var onAppearanceChange: (() -> Void)?
 
@@ -96,13 +101,193 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         override func updateLayer() {
             layer?.backgroundColor = fill.cgColor
             layer?.borderColor = stroke?.cgColor
-            layer?.borderWidth = stroke == nil ? 0 : 1
+            layer?.borderWidth = stroke == nil ? 0 : strokeWidth
             layer?.cornerRadius = corner
         }
 
         override func viewDidChangeEffectiveAppearance() {
             super.viewDidChangeEffectiveAppearance()
             onAppearanceChange?()
+        }
+    }
+
+    /// Warm-paper segmented control for switching between space-based and
+    /// count-based clipboard history limits.
+    private final class ModeSegmentedControl: PaperView {
+        private final class SegmentItem: NSView {
+            let mode: ClipboardLimitMode
+            var onSelect: ((ClipboardLimitMode) -> Void)?
+            private let pill = PaperView()
+            private let label: NSTextField
+
+            init(mode: ClipboardLimitMode, title: String) {
+                self.mode = mode
+                self.label = NSTextField(labelWithString: title)
+                super.init(frame: .zero)
+                pill.corner = 5
+                pill.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(pill)
+                label.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+                label.alignment = .center
+                label.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(label)
+                NSLayoutConstraint.activate([
+                    pill.topAnchor.constraint(equalTo: topAnchor),
+                    pill.leadingAnchor.constraint(equalTo: leadingAnchor),
+                    pill.trailingAnchor.constraint(equalTo: trailingAnchor),
+                    pill.bottomAnchor.constraint(equalTo: bottomAnchor),
+                    label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
+                    label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
+                    label.centerYAnchor.constraint(equalTo: centerYAnchor),
+                    heightAnchor.constraint(equalToConstant: 22)
+                ])
+                setAccessibilityElement(true)
+                setAccessibilityRole(.radioButton)
+                setAccessibilityLabel(title)
+            }
+
+            required init?(coder: NSCoder) { nil }
+
+            func setSelected(_ selected: Bool) {
+                pill.fill = selected ? SettingsPanel.accent : .clear
+                label.textColor = selected ? SettingsPanel.accentForeground : .labelColor
+                setAccessibilityValue(selected)
+            }
+
+            override func mouseDown(with event: NSEvent) {
+                onSelect?(mode)
+            }
+        }
+
+        var onChange: ((ClipboardLimitMode) -> Void)?
+        private let spaceItem = SegmentItem(mode: .space, title: "按空间")
+        private let countItem = SegmentItem(mode: .count, title: "按条数")
+        private(set) var selectedMode: ClipboardLimitMode = .space
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            fill = SettingsPanel.keycap
+            stroke = SettingsPanel.hairline
+            corner = 7
+            spaceItem.onSelect = { [weak self] in self?.select($0, notify: true) }
+            countItem.onSelect = { [weak self] in self?.select($0, notify: true) }
+            let stack = NSStackView(views: [spaceItem, countItem])
+            stack.orientation = .horizontal
+            stack.spacing = 2
+            stack.alignment = .centerY
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+                stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+                stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+                stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2)
+            ])
+            select(.space, notify: false)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func select(_ mode: ClipboardLimitMode, notify: Bool = false) {
+            let changed = mode != selectedMode
+            selectedMode = mode
+            spaceItem.setSelected(mode == .space)
+            countItem.setSelected(mode == .count)
+            if notify && changed { onChange?(mode) }
+        }
+    }
+
+    /// Editable numeric input paired with a quiet unit suffix inside a rounded capsule.
+    private final class EditableLimitCapsule: PaperView {
+        let field = NSTextField(string: "")
+        let unitLabel = NSTextField(labelWithString: "MB")
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            fill = SettingsPanel.keycap
+            stroke = SettingsPanel.hairline
+            corner = 6
+
+            field.isBordered = false
+            field.drawsBackground = false
+            field.focusRingType = .none
+            field.alignment = .right
+            field.font = .monospacedSystemFont(ofSize: 12.5, weight: .medium)
+            field.textColor = .labelColor
+            field.usesSingleLineMode = true
+            field.lineBreakMode = .byClipping
+            field.translatesAutoresizingMaskIntoConstraints = false
+
+            unitLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            unitLabel.textColor = .secondaryLabelColor
+            unitLabel.setContentHuggingPriority(.required, for: .horizontal)
+            unitLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            unitLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            addSubview(field)
+            addSubview(unitLabel)
+            NSLayoutConstraint.activate([
+                heightAnchor.constraint(equalToConstant: 26),
+                widthAnchor.constraint(equalToConstant: 92),
+                unitLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+                unitLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+                field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+                field.trailingAnchor.constraint(equalTo: unitLabel.leadingAnchor, constant: -4),
+                field.centerYAnchor.constraint(equalTo: centerYAnchor)
+            ])
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func setFocused(_ focused: Bool) {
+            stroke = focused ? SettingsPanel.accent : SettingsPanel.hairline
+            strokeWidth = focused ? 1.5 : 1
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.makeFirstResponder(field)
+        }
+    }
+
+    /// Thin 4 pt horizontal bar showing disk cache usage relative to the space cap.
+    private final class StorageBarView: PaperView {
+        private let fillView = PaperView()
+        private var fillWidthConstraint: NSLayoutConstraint?
+        private var ratio: CGFloat = 0
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            fill = SettingsPanel.keycap
+            corner = 2
+            wantsLayer = true
+            layer?.masksToBounds = true
+            fillView.fill = SettingsPanel.accent
+            fillView.corner = 2
+            fillView.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(fillView)
+            let width = fillView.widthAnchor.constraint(equalToConstant: 0)
+            fillWidthConstraint = width
+            NSLayoutConstraint.activate([
+                heightAnchor.constraint(equalToConstant: 4),
+                widthAnchor.constraint(equalToConstant: 156),
+                fillView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                fillView.topAnchor.constraint(equalTo: topAnchor),
+                fillView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                width
+            ])
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func setProgress(_ value: CGFloat) {
+            ratio = min(max(value, 0), 1)
+            fillWidthConstraint?.constant = bounds.width > 0 ? bounds.width * ratio : 156 * ratio
+            needsLayout = true
+        }
+
+        override func layout() {
+            super.layout()
+            fillWidthConstraint?.constant = bounds.width * ratio
         }
     }
 
@@ -188,21 +373,48 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private let recordTextKeyButton = NSButton(title: "录制", target: nil, action: nil)
     private let menuBarSwitch = NSSwitch()
     private let pasteSwitch = NSSwitch()
-    private let menuPermission = NSTextField(labelWithString: "")
+    private let screenRecordingStatus = NSTextField(labelWithString: "")
+    private let screenRecordingButton = NSButton(title: "授权…", target: nil, action: nil)
+    private let accessibilityStatus = NSTextField(labelWithString: "")
+    private let accessibilityButton = NSButton(title: "授权…", target: nil, action: nil)
+    private let launchAtLoginFootnote = NSTextField(wrappingLabelWithString: "")
+    private let launchAtLoginSwitch = NSSwitch()
+    private let launchAtLoginSettingsButton = NSButton(title: "去设置", target: nil, action: nil)
+    private let launchAtLoginHostedLabel = NSTextField(labelWithString: "由宿主管理")
     private let autoCheckSwitch = NSSwitch()
     private let autoDownloadSwitch = NSSwitch()
     private let persistenceSwitch = NSSwitch()
-    private let historyLimitStepper = NSStepper()
-    private let historyLimitValueLabel = NSTextField(labelWithString: "")
+    private let limitModeControl = ModeSegmentedControl()
+    private let limitRowTitleLabel = NSTextField(labelWithString: "")
+    private let limitRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
+    private let limitCapsule = EditableLimitCapsule()
+    private let limitStepper = NSStepper()
+    private let storageRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
     private let storageBytesLabel = NSTextField(labelWithString: "")
+    private let storageBar = StorageBarView()
     private let storageCountsLabel = NSTextField(labelWithString: "")
+    private var revertingLimitField = false
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let updateButton = NSButton(title: "检查更新…", target: nil, action: nil)
 
     var onApply: ((NativeSettings) throws -> Void)?
+    var onRequestScreenRecordingPermission: (() -> Void)?
+    var onRequestAccessibilityPermission: (() -> Void)?
+    var screenRecordingStatusProvider: (() -> Bool)? {
+        didSet { refreshScreenRecordingPermission() }
+    }
+    var accessibilityStatusProvider: (() -> Bool)? {
+        didSet { refreshAccessibilityPermission() }
+    }
+    var launchAtLoginStatus: (() -> LaunchAtLoginStatus)? {
+        didSet { refreshLaunchAtLogin() }
+    }
+    var onToggleLaunchAtLogin: ((Bool) throws -> Void)?
+    var onOpenLoginItemsSettings: (() -> Void)?
     var onCheckUpdates: (() -> Void)? {
         didSet { updateButton.isHidden = onCheckUpdates == nil }
     }
+    var isRecordingShortcut: Bool { recordingTarget != nil }
     /// Wired by the app delegate to the clipboard store, for the storage row.
     var storageProvider: (() -> ClipboardStore.StorageUsage?)?
 
@@ -358,6 +570,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         case .general: views.append(buildGeneralCard())
         case .shortcuts: views.append(contentsOf: buildShortcutCards())
         case .clipboard: views.append(buildClipboardCard())
+        case .permissions: views.append(buildPermissionsCard())
         case .about: views.append(buildAboutCard())
         }
         let stack = NSStackView(views: views)
@@ -420,15 +633,19 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
 
     /// Secondary 11 pt text with extra leading for wrapped Chinese footnotes.
     private func footnoteLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        setFootnote(label, text: text)
+        return label
+    }
+
+    private func setFootnote(_ label: NSTextField, text: String) {
         let style = NSMutableParagraphStyle()
         style.lineHeightMultiple = 1.45
-        let label = NSTextField(wrappingLabelWithString: text)
         label.attributedStringValue = NSAttributedString(
             string: text,
             attributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
                          .foregroundColor: NSColor.secondaryLabelColor,
                          .paragraphStyle: style])
-        return label
     }
 
     /// Label on the left, control on the right, optional quiet footnote under
@@ -438,9 +655,14 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private func row(label: String, footnote: String? = nil, control: NSView) -> NSView {
         let title = NSTextField(labelWithString: label)
         title.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        var leftViews: [NSView] = [title]
-        if let footnote {
-            leftViews.append(footnoteLabel(footnote))
+        return row(titleLabel: title, footnoteLabel: footnote.map { footnoteLabel($0) }, control: control)
+    }
+
+    private func row(titleLabel: NSTextField, footnoteLabel: NSTextField? = nil, control: NSView) -> NSView {
+        titleLabel.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        var leftViews: [NSView] = [titleLabel]
+        if let footnoteLabel {
+            leftViews.append(footnoteLabel)
         }
         let left = NSStackView(views: leftViews)
         left.orientation = .vertical
@@ -458,15 +680,26 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         let container = NSView()
         container.addSubview(left)
         container.addSubview(control)
-        NSLayoutConstraint.activate([
+        var constraints = [
             left.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            left.topAnchor.constraint(equalTo: container.topAnchor, constant: 9),
-            left.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -9),
             left.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -12),
             control.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             control.centerYAnchor.constraint(equalTo: container.centerYAnchor),
             container.heightAnchor.constraint(greaterThanOrEqualToConstant: 46)
-        ])
+        ]
+        if footnoteLabel != nil {
+            constraints.append(contentsOf: [
+                left.topAnchor.constraint(equalTo: container.topAnchor, constant: 9),
+                left.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -9)
+            ])
+        } else {
+            constraints.append(contentsOf: [
+                left.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                left.topAnchor.constraint(greaterThanOrEqualTo: container.topAnchor, constant: 9),
+                left.bottomAnchor.constraint(lessThanOrEqualTo: container.bottomAnchor, constant: -9)
+            ])
+        }
+        NSLayoutConstraint.activate(constraints)
         return container
     }
 
@@ -500,7 +733,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         button.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         button.bezelColor = Self.keycap
         button.translatesAutoresizingMaskIntoConstraints = false
-        button.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 64).isActive = true
         return button
     }
 
@@ -543,9 +776,6 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         let global = card(rows: [
             keyRow(label: "截图", footnote: nil, value: captureValueLabel,
                    button: recordCaptureButton, action: #selector(recordCaptureShortcut)),
-            row(label: "截图时保留打开的菜单",
-                footnote: "独立运行且已获辅助功能权限时自动启用。",
-                control: keycap(menuPermission)),
             keyRow(label: "剪贴板历史", footnote: nil, value: historyValueLabel,
                    button: recordHistoryButton, action: #selector(recordHistoryShortcut))
         ])
@@ -565,18 +795,75 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         return [global, actions, restoreRow]
     }
 
-    /// Value label + stepper, the control shape of the limit row.
-    private func limitControl(stepper: NSStepper, value: NSTextField,
-                              range: ClosedRange<Int>, step: Int, action: Selector) -> NSView {
-        stepper.minValue = Double(range.lowerBound)
-        stepper.maxValue = Double(range.upperBound)
-        stepper.increment = Double(step)
-        stepper.valueWraps = false
-        stepper.target = self
-        stepper.action = action
-        value.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
-        value.textColor = .secondaryLabelColor
-        let stack = NSStackView(views: [value, stepper])
+    private func buildPermissionsCard() -> NSView {
+        screenRecordingButton.setAccessibilityIdentifier("permission.screenRecording.action")
+        accessibilityButton.setAccessibilityIdentifier("permission.accessibility.action")
+        launchAtLoginSettingsButton.setAccessibilityIdentifier("permission.launchAtLogin.settings")
+        launchAtLoginSwitch.setAccessibilityIdentifier("permission.launchAtLogin.switch")
+
+        let screenControls = NSStackView(views: [
+            keycap(screenRecordingStatus),
+            recordButton(screenRecordingButton, action: #selector(requestScreenRecordingPermission))
+        ])
+        screenControls.orientation = .horizontal
+        screenControls.spacing = 8
+        screenControls.alignment = .centerY
+        screenControls.detachesHiddenViews = true
+
+        let accessibilityControls = NSStackView(views: [
+            keycap(accessibilityStatus),
+            recordButton(accessibilityButton, action: #selector(requestAccessibilityPermission))
+        ])
+        accessibilityControls.orientation = .horizontal
+        accessibilityControls.spacing = 8
+        accessibilityControls.alignment = .centerY
+        accessibilityControls.detachesHiddenViews = true
+
+        let launchAtLoginRow: NSView
+        if isHosted {
+            launchAtLoginRow = row(
+                label: "开机自启动",
+                footnote: "由外部桌面宿主统一管理。",
+                control: keycap(launchAtLoginHostedLabel)
+            )
+        } else {
+            launchAtLoginSwitch.target = self
+            launchAtLoginSwitch.action = #selector(toggleLaunchAtLogin)
+            let launchControls = NSStackView(views: [
+                recordButton(launchAtLoginSettingsButton, action: #selector(openLoginItemsSettings)),
+                launchAtLoginSwitch
+            ])
+            launchControls.orientation = .horizontal
+            launchControls.spacing = 8
+            launchControls.alignment = .centerY
+            launchControls.detachesHiddenViews = true
+            let launchTitle = NSTextField(labelWithString: "开机自启动")
+            launchAtLoginRow = row(
+                titleLabel: launchTitle,
+                footnoteLabel: launchAtLoginFootnote,
+                control: launchControls
+            )
+        }
+
+        return card(rows: [
+            row(label: "屏幕录制",
+                footnote: "用于框选、窗口与长截图采集；首次授权后可能需要重启应用生效。",
+                control: screenControls),
+            row(label: "辅助功能",
+                footnote: "用于截图时保留打开的原生菜单，以及选中历史后直接粘贴回原窗口。",
+                control: accessibilityControls),
+            launchAtLoginRow
+        ])
+    }
+
+    private func buildLimitControl() -> NSView {
+        limitCapsule.field.delegate = self
+        limitCapsule.field.setAccessibilityLabel("上限数值")
+        limitStepper.controlSize = .small
+        limitStepper.valueWraps = false
+        limitStepper.target = self
+        limitStepper.action = #selector(limitStepperChanged)
+        let stack = NSStackView(views: [limitCapsule, limitStepper])
         stack.orientation = .horizontal
         stack.spacing = 6
         stack.alignment = .centerY
@@ -586,29 +873,34 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     private func buildClipboardCard() -> NSView {
         persistenceSwitch.target = self
         persistenceSwitch.action = #selector(togglePersistence)
+        limitModeControl.onChange = { [weak self] mode in
+            self?.applyLimitMode(mode)
+        }
         storageBytesLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
         storageBytesLabel.alignment = .right
-        storageCountsLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        storageCountsLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         storageCountsLabel.textColor = .secondaryLabelColor
         storageCountsLabel.alignment = .right
-        let storageStack = NSStackView(views: [storageBytesLabel, storageCountsLabel])
+        let storageStack = NSStackView(views: [storageBytesLabel, storageBar, storageCountsLabel])
         storageStack.orientation = .vertical
         storageStack.alignment = .trailing
-        storageStack.spacing = 2
+        storageStack.spacing = 4
+        let storageTitle = NSTextField(labelWithString: "存储占用")
         return card(rows: [
             row(label: "保存图片历史到磁盘缓存",
-                footnote: "图片原图另有 7 天 / 50 MB 上限，缓存目录权限 0700。关闭后立即删除缓存；不开启时内存里只保留 128 px 缩略图与识别文本。",
+                footnote: "开启后保存原图，关闭时立即清空缓存目录（权限 0700）。",
                 control: persistenceSwitch),
-            row(label: "历史保留数量",
-                footnote: "图片与文本合计，超出的从最旧开始淘汰。调小后立即裁剪。",
-                control: limitControl(stepper: historyLimitStepper, value: historyLimitValueLabel,
-                                      range: ClipboardLimits.range, step: 10,
-                                      action: #selector(historyLimitChanged))),
-            row(label: "存储占用",
-                footnote: "磁盘缓存目录的实际大小（含历史索引）。未开启磁盘缓存时不占磁盘，历史只在内存里。",
+            row(label: "历史上限方式",
+                footnote: nil,
+                control: limitModeControl),
+            row(titleLabel: limitRowTitleLabel,
+                footnoteLabel: limitRowFootnoteLabel,
+                control: buildLimitControl()),
+            row(titleLabel: storageTitle,
+                footnoteLabel: storageRowFootnoteLabel,
                 control: storageStack),
             row(label: "隐私",
-                footnote: "被标记为隐藏或临时类型的复制内容（例如来自密码管理器）不会进入历史。剪贴板内容不离开这台 Mac。",
+                footnote: "密码管理器等标记为隐藏或临时的内容不会进入历史，数据不离开这台 Mac。",
                 control: NSView())
         ])
     }
@@ -672,30 +964,13 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     }
 
     func updateUpdaterState(_ state: UpdateState) {
-        switch state {
-        case .idle, .upToDate, .failed:
-            updateButton.title = "检查更新…"
-            updateButton.isEnabled = true
-        case .available(let version):
-            updateButton.title = "下载新版本 \(version)…"
-            updateButton.isEnabled = true
-        case .checking:
-            updateButton.title = "正在检查更新…"
-            updateButton.isEnabled = false
-        case .downloading(let version):
-            updateButton.title = "正在下载 \(version)…"
-            updateButton.isEnabled = false
-        case .ready(let version):
-            updateButton.title = "新版本 \(version) 将自动安装"
-            updateButton.isEnabled = false
-        case .installing:
-            updateButton.title = "正在安装…"
-            updateButton.isEnabled = false
-        }
+        updateButton.title = state.actionTitle
+        updateButton.isEnabled = state.isActionEnabled
     }
 
     private func selectSection(_ section: Section) {
         let changed = section != currentSection
+        if changed { endLimitEditing(commit: true) }
         currentSection = section
         stopRecording()
         statusLabel.stringValue = ""
@@ -705,7 +980,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         }
         for (key, row) in sectionRows { row.setSelected(key == section) }
         if section == .clipboard { refreshStorage() }
-        if section == .shortcuts { refreshMenuPermission() }
+        if section == .permissions { refreshPermissions() }
         if changed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = 0
@@ -733,7 +1008,9 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         statusLabel.stringValue = ""
         refreshUI()
         NSApp.activate(ignoringOtherApps: true)
-        window?.center()
+        if window?.isVisible != true {
+            window?.center()
+        }
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -758,32 +1035,139 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
         // The switch reads as the positive form: on = icon shown.
         menuBarSwitch.state = settings.hideMenuBarIcon ? .off : .on
         pasteSwitch.state = settings.pasteOnSelect ? .on : .off
-        refreshMenuPermission()
+        refreshPermissions()
         autoCheckSwitch.state = settings.autoCheckUpdates ? .on : .off
         autoDownloadSwitch.state = settings.autoDownloadUpdates ? .on : .off
         autoDownloadSwitch.isEnabled = settings.autoCheckUpdates
         persistenceSwitch.state = settings.imagePersistenceEnabled ? .on : .off
-        historyLimitStepper.intValue = Int32(settings.clipboardHistoryLimit)
-        historyLimitValueLabel.stringValue = "\(settings.clipboardHistoryLimit) 条"
+        limitModeControl.select(settings.clipboardLimitMode, notify: false)
+        refreshLimitRow()
         refreshStorage()
     }
 
-    func refreshMenuPermission() {
-        menuPermission.stringValue = isHosted ? "由宿主管理" : (PasteSynthesizer.isTrusted ? "已授权" : "未授权")
+    func refreshPermissions() {
+        refreshScreenRecordingPermission()
+        refreshAccessibilityPermission()
+        refreshLaunchAtLogin()
+    }
+
+    func refreshScreenRecordingPermission(hasAccess: @autoclosure () -> Bool = CGPreflightScreenCaptureAccess()) {
+        let granted = screenRecordingStatusProvider?() ?? hasAccess()
+        screenRecordingStatus.stringValue = granted ? "已授权" : "未授权"
+        screenRecordingStatus.textColor = granted ? .labelColor : .secondaryLabelColor
+        screenRecordingButton.isHidden = granted
+        styleRecordButton(screenRecordingButton, active: false)
+    }
+
+    func refreshAccessibilityPermission(isTrusted: @autoclosure () -> Bool = PasteSynthesizer.isTrusted) {
+        if isHosted {
+            accessibilityStatus.stringValue = "由宿主管理"
+            accessibilityStatus.textColor = .secondaryLabelColor
+            accessibilityButton.isHidden = true
+        } else {
+            let trusted = accessibilityStatusProvider?() ?? isTrusted()
+            accessibilityStatus.stringValue = trusted ? "已授权" : "未授权"
+            accessibilityStatus.textColor = trusted ? .labelColor : .secondaryLabelColor
+            accessibilityButton.isHidden = trusted
+        }
+        styleRecordButton(accessibilityButton, active: false)
+    }
+
+    func refreshLaunchAtLogin(status overrideStatus: LaunchAtLoginStatus? = nil) {
+        guard !isHosted else {
+            launchAtLoginHostedLabel.stringValue = "由宿主管理"
+            launchAtLoginHostedLabel.textColor = .secondaryLabelColor
+            return
+        }
+        let status = overrideStatus ?? launchAtLoginStatus?() ?? .unavailable
+        launchAtLoginSwitch.state = status == .enabled ? .on : .off
+        let needsApproval = status == .requiresApproval
+        launchAtLoginSettingsButton.isHidden = !needsApproval
+        setFootnote(
+            launchAtLoginFootnote,
+            text: needsApproval
+                ? "等待系统批准：请在「系统设置 → 通用 → 登录项」中允许 SuperTools。"
+                : "登录 macOS 时自动在后台启动 SuperTools。"
+        )
+        styleRecordButton(launchAtLoginSettingsButton, active: false)
+    }
+
+    private var isEditingLimitField: Bool {
+        window?.firstResponder === limitCapsule.field.currentEditor()
+    }
+
+    private func refreshLimitRow() {
+        switch settings.clipboardLimitMode {
+        case .space:
+            limitRowTitleLabel.stringValue = "存储空间上限"
+            setFootnote(
+                limitRowFootnoteLabel,
+                text: settings.imagePersistenceEnabled
+                    ? "原图与索引上限（50–4096 MB），超出先清最旧图片。"
+                    : "未开磁盘缓存时仅留内存（最高 64 MB），开启后按此上限存原图。"
+            )
+            limitCapsule.unitLabel.stringValue = "MB"
+            limitStepper.minValue = Double(ClipboardLimits.storageRangeMB.lowerBound)
+            limitStepper.maxValue = Double(ClipboardLimits.storageRangeMB.upperBound)
+            limitStepper.increment = 50
+            limitStepper.intValue = Int32(settings.clipboardStorageLimitMB)
+            if !isEditingLimitField {
+                limitCapsule.field.stringValue = "\(settings.clipboardStorageLimitMB)"
+            }
+        case .count:
+            limitRowTitleLabel.stringValue = "历史保留条数"
+            setFootnote(
+                limitRowFootnoteLabel,
+                text: settings.imagePersistenceEnabled
+                    ? "图片与文本合计（20–5000 条），调小立即裁剪，磁盘保底 1 GB。"
+                    : "图片与文本合计（20–5000 条），调小后立即裁剪。"
+            )
+            limitCapsule.unitLabel.stringValue = "条"
+            limitStepper.minValue = Double(ClipboardLimits.range.lowerBound)
+            limitStepper.maxValue = Double(ClipboardLimits.range.upperBound)
+            limitStepper.increment = 10
+            limitStepper.intValue = Int32(settings.clipboardHistoryLimit)
+            if !isEditingLimitField {
+                limitCapsule.field.stringValue = "\(settings.clipboardHistoryLimit)"
+            }
+        }
     }
 
     /// The storage row reads the store live; it refreshes with every
     /// refreshUI (present, apply, section switch via refreshTheme) so the
     /// number on screen is never the one from before a toggle or a trim.
     private func refreshStorage() {
+        setFootnote(
+            storageRowFootnoteLabel,
+            text: settings.imagePersistenceEnabled
+                ? "缓存目录实际占用（含历史索引）。"
+                : "未开启磁盘缓存，历史仅留在内存里。"
+        )
         guard let usage = storageProvider?() else {
-            storageBytesLabel.stringValue = "—"
+            storageBytesLabel.stringValue = settings.imagePersistenceEnabled ? "—" : "0 B · 仅在内存"
+            storageBar.isHidden = true
             storageCountsLabel.stringValue = ""
             return
         }
-        storageBytesLabel.stringValue = ByteCountFormatter.string(
-            fromByteCount: Int64(usage.diskBytes), countStyle: .file)
-        storageCountsLabel.stringValue = "图片 \(usage.imageEntries) 条 · 文本 \(usage.textEntries) 条 · 原图已存 \(usage.savedImageFiles) 张"
+        let counts = "图片 \(usage.imageEntries) · 文本 \(usage.textEntries) · 原图 \(usage.savedImageFiles)"
+        storageCountsLabel.stringValue = counts
+        guard settings.imagePersistenceEnabled else {
+            storageBytesLabel.stringValue = "0 B · 仅在内存"
+            storageBar.isHidden = true
+            return
+        }
+        let usedText = ByteCountFormatter.string(fromByteCount: Int64(usage.diskBytes), countStyle: .file)
+        if settings.clipboardLimitMode == .space {
+            let limitMB = settings.clipboardStorageLimitMB
+            storageBytesLabel.stringValue = "\(usedText) / \(limitMB) MB"
+            storageBar.isHidden = false
+            let limitBytes = max(1, limitMB * ClipboardLimits.bytesPerMB)
+            let raw = CGFloat(usage.diskBytes) / CGFloat(limitBytes)
+            storageBar.setProgress(usage.diskBytes > 0 ? max(0.02, raw) : 0)
+        } else {
+            storageBytesLabel.stringValue = usedText
+            storageBar.isHidden = true
+        }
     }
 
     private func styleRecordButton(_ button: NSButton, active: Bool) {
@@ -814,16 +1198,185 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
 
     @objc private func togglePersistence() {
         stopRecording()
+        endLimitEditing(commit: true)
         var updated = settings
         updated.imagePersistenceEnabled = (persistenceSwitch.state == .on)
         applyUpdatedSettings(updated, message: "")
     }
 
-    @objc private func historyLimitChanged() {
+    func selectGeneralSection() {
+        selectSection(.general)
+    }
+
+    func selectShortcutsSection() {
+        selectSection(.shortcuts)
+    }
+
+    func selectClipboardSection() {
+        selectSection(.clipboard)
+    }
+
+    func selectPermissionsSection() {
+        selectSection(.permissions)
+    }
+
+    @objc private func requestScreenRecordingPermission() {
         stopRecording()
+        if let onRequestScreenRecordingPermission {
+            onRequestScreenRecordingPermission()
+        } else {
+            let granted = CGRequestScreenCaptureAccess()
+            if !granted {
+                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
+                NSWorkspace.shared.open(url)
+            }
+        }
+        refreshScreenRecordingPermission()
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.stringValue = screenRecordingButton.isHidden
+            ? "屏幕录制已授权"
+            : "请在系统设置 → 隐私与安全性 → 屏幕录制中允许 SuperTools，授权后可能需要重启应用生效。"
+    }
+
+    @objc private func requestAccessibilityPermission() {
+        stopRecording()
+        if let onRequestAccessibilityPermission {
+            onRequestAccessibilityPermission()
+        } else {
+            PasteSynthesizer.requestPermission()
+            PasteSynthesizer.openAccessibilitySettings()
+        }
+        refreshAccessibilityPermission()
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.stringValue = accessibilityButton.isHidden
+            ? "辅助功能已授权"
+            : "请在系统设置 → 隐私与安全性 → 辅助功能中允许 SuperTools，授权后将自动生效。"
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        stopRecording()
+        let enabled = (launchAtLoginSwitch.state == .on)
+        do {
+            try onToggleLaunchAtLogin?(enabled)
+            refreshLaunchAtLogin()
+            statusLabel.textColor = .secondaryLabelColor
+            statusLabel.stringValue = enabled ? "已开启开机自启动" : "已关闭开机自启动"
+        } catch let error as LaunchAtLoginError where error == .requiresApproval {
+            refreshLaunchAtLogin()
+            statusLabel.textColor = .secondaryLabelColor
+            statusLabel.stringValue = error.localizedDescription
+        } catch {
+            refreshLaunchAtLogin()
+            statusLabel.textColor = .systemRed
+            statusLabel.stringValue = error.localizedDescription
+        }
+    }
+
+    @objc private func openLoginItemsSettings() {
+        stopRecording()
+        onOpenLoginItemsSettings?()
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.stringValue = LaunchAtLoginError.requiresApproval.localizedDescription
+    }
+
+    func applyLimitMode(_ mode: ClipboardLimitMode) {
+        stopRecording()
+        endLimitEditing(commit: true)
         var updated = settings
-        updated.clipboardHistoryLimit = ClipboardLimits.clamped(Int(historyLimitStepper.intValue))
+        updated.clipboardLimitMode = mode
         applyUpdatedSettings(updated, message: "")
+    }
+
+    @objc private func limitStepperChanged() {
+        stopRecording()
+        endLimitEditing(commit: false)
+        applyNumericLimit(Int(limitStepper.intValue), notifyClamp: false)
+    }
+
+    func commitLimitText(_ raw: String) {
+        let digits = raw.filter { $0.isASCII && $0.isNumber }
+        guard !digits.isEmpty else {
+            refreshLimitRow()
+            return
+        }
+        let parsed = Int(digits) ?? Int.max
+        applyNumericLimit(parsed, notifyClamp: true)
+    }
+
+    private func stepCurrentLimit(delta: Int) {
+        let current = settings.clipboardLimitMode == .space
+            ? settings.clipboardStorageLimitMB
+            : settings.clipboardHistoryLimit
+        let step = settings.clipboardLimitMode == .space ? 50 : 10
+        applyNumericLimit(current + delta * step, notifyClamp: false)
+        limitCapsule.field.stringValue = settings.clipboardLimitMode == .space
+            ? "\(settings.clipboardStorageLimitMB)"
+            : "\(settings.clipboardHistoryLimit)"
+        limitCapsule.field.currentEditor()?.selectAll(nil)
+    }
+
+    private func applyNumericLimit(_ value: Int, notifyClamp: Bool) {
+        var updated = settings
+        let message: String
+        switch settings.clipboardLimitMode {
+        case .space:
+            let clamped = ClipboardLimits.clampedStorageMB(value)
+            updated.clipboardStorageLimitMB = clamped
+            message = (notifyClamp && clamped != value) ? "已调整至允许范围（\(clamped) MB）" : ""
+        case .count:
+            let clamped = ClipboardLimits.clamped(value)
+            updated.clipboardHistoryLimit = clamped
+            message = (notifyClamp && clamped != value) ? "已调整至允许范围（\(clamped) 条）" : ""
+        }
+        applyUpdatedSettings(updated, message: message)
+    }
+
+    private func endLimitEditing(commit: Bool) {
+        guard isEditingLimitField else { return }
+        if !commit { revertingLimitField = true }
+        window?.makeFirstResponder(nil)
+        revertingLimitField = false
+    }
+
+    // MARK: - NSTextFieldDelegate
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === limitCapsule.field else { return }
+        stopRecording()
+        limitCapsule.setFocused(true)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === limitCapsule.field else { return }
+        limitCapsule.setFocused(false)
+        guard !revertingLimitField else { return }
+        commitLimitText(limitCapsule.field.stringValue)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        guard control === limitCapsule.field else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)):
+            window?.makeFirstResponder(nil)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            revertingLimitField = true
+            limitCapsule.field.stringValue = settings.clipboardLimitMode == .space
+                ? "\(settings.clipboardStorageLimitMB)"
+                : "\(settings.clipboardHistoryLimit)"
+            statusLabel.stringValue = ""
+            window?.makeFirstResponder(nil)
+            revertingLimitField = false
+            return true
+        case #selector(NSResponder.moveUp(_:)):
+            stepCurrentLimit(delta: 1)
+            return true
+        case #selector(NSResponder.moveDown(_:)):
+            stepCurrentLimit(delta: -1)
+            return true
+        default:
+            return false
+        }
     }
 
     @objc private func toggleAutoCheck() {
@@ -953,8 +1506,13 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        endLimitEditing(commit: true)
         stopRecording()
         refreshUI()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        refreshPermissions()
     }
 
     func windowDidResignKey(_ notification: Notification) {

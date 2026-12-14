@@ -20,7 +20,6 @@ public enum ClipboardError: LocalizedError {
 
 @MainActor
 public final class ImageDiskCache {
-    public static let byteLimit = 50_000_000
     let directory: URL
 
     public init(directory: URL) { self.directory = directory }
@@ -87,19 +86,21 @@ public final class ImageDiskCache {
         return data as Data
     }
 
-    func save(_ image: CGImage, hash: String, png: Data? = nil,
+    func save(_ image: CGImage, hash: String, png: Data? = nil, maxImageBytes: Int,
               prepareSpace: (Int) throws -> Void) throws -> URL {
         let url = try url(for: hash)
         if FileManager.default.fileExists(atPath: url.path) { return url }
         let data = try png ?? Self.pngData(image)
-        // Reserve 8 MiB for bounded text and metadata. A single image may never
-        // consume the whole directory budget, even before LRU reconciliation.
-        guard data.count <= Self.byteLimit - 8 * 1024 * 1024 else { throw ClipboardError.imageTooLarge }
+        guard data.count <= maxImageBytes else { throw ClipboardError.imageTooLarge }
         try ensureDirectory()
         try prepareSpace(data.count)
         try data.write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         return url
+    }
+
+    func fileSize(at url: URL) -> Int {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
     }
 
     func remove(_ hash: String) throws {
