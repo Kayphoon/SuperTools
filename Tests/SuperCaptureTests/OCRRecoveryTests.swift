@@ -18,17 +18,17 @@ private final class ScriptedEngine: OCREngine, @unchecked Sendable {
     var resetCount: Int { lock.lock(); defer { lock.unlock() }; return resets }
 
     func recognize(_ image: CGImage, mode: OCRComputeMode) async throws -> String {
-        lock.lock()
-        calls.append(mode)
-        let next: Outcome = script.isEmpty ? .fail : script.removeFirst()
-        lock.unlock()
+        let next: Outcome = lock.withLock {
+            calls.append(mode)
+            return script.isEmpty ? .fail : script.removeFirst()
+        }
         switch next {
         case .text(let value): return value
         case .fail: throw OCREngineError.recognizer(domain: "com.apple.TextRecognition", code: 1, description: "CRImageReaderError")
         }
     }
 
-    func reset() async { lock.lock(); resets += 1; lock.unlock() }
+    func reset() async { lock.withLock { resets += 1 } }
 }
 
 private final class Clock: @unchecked Sendable {

@@ -256,10 +256,10 @@ public final class OCRWorkerEngine: OCREngine, @unchecked Sendable {
     }
 
     public func reset() async {
-        lock.lock()
-        let current = connection
-        connection = nil
-        lock.unlock()
+        let current = lock.withLock { () -> OCRWorkerConnection? in
+            defer { connection = nil }
+            return connection
+        }
         current?.terminate(reason: "reset")
     }
 
