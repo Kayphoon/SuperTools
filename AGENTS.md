@@ -8,7 +8,7 @@
 |---|---|
 | `Package.swift` | SwiftPM 包定义：`SuperCapture`、`SuperClipboard` 两个核心库，可执行入口 `SuperTools`，以及 Swift Testing 测试靶标 |
 | `Sources/SuperCapture/Core/` | 屏幕采集（`ScreenGrabber`）、多显示器选区几何（`SelectionGeometry`、`ResizeHandle`）、马赛克与边框栅格化合成（`AnnotationRenderer`） |
-| `Sources/SuperCapture/Service/` | 单任务串行 `OCRService`（基于 `VNRecognizeTextRequest`，中英双语 accurate 识别） |
+| `Sources/SuperCapture/Service/` | 单任务串行 `OCRService`（基于 `VNRecognizeTextRequest`，中英双语 accurate 识别；重试/CPU 降级/连续失败保护）、`OCRWorker`（OCR 子进程及其客户端） |
 | `Sources/SuperCapture/UI/` | 非激活多屏截图浮层（`OverlayWindowController`、`CanvasView`）与手动滚动长截图会话（`ScrollCaptureController`，拼接匹配在 `Core/ScrollStitcher.swift`） |
 | `Sources/SuperClipboard/Monitor/` | 250 ms `changeCount` 剪贴板轮询与敏感类型过滤（`PasteboardMonitor`） |
 | `Sources/SuperClipboard/Storage/` | 内存 LRU 历史仓库（`ClipboardStore`）与有界图片磁盘缓存（`ImageDiskCache`） |
@@ -37,6 +37,7 @@
 3. **异步 OCR 防竞态与单任务队列**：
    - `OCRService` 为单任务串行 `actor`，新识别请求到来时先取消尚未完成的旧任务，不在内存中排队堆积全尺寸 `CGImage`；高度超过 `16,384 px` 的超长图直接跳过 OCR（`OCRFailure.imageTooTall`），不触发整图识别。
    - 截图复制图片后后台异步执行 OCR：若 OCR 完成时历史条目已被淘汰，直接丢弃结果；若 `NSPasteboard.general.changeCount` 已发生变化，**严禁改写系统剪贴板**，仅将识别出的文本回填至对应的 `ClipboardEntry.ocrText` 供历史搜索使用。
+   - **OCR 在独立子进程中运行并自动恢复**：Vision 识别跑在同一可执行文件的 `--ocr-worker` 子进程（`OCRWorkerEngine`，stdin/stdout 二进制帧，RGBA 像素直传，不落盘），首个请求时才懒启动。macOS 磁盘紧张时可能在运行中回收 `com.apple.e5rt.e5bundlecache`，导致 `CRImageReaderError` code 1 / E5RT code 13。`OCRService` 对同一张原图依次尝试：硬件加速 → 重启子进程后硬件加速 → CPU；CPU 成功后后续请求留在 CPU，每 5 分钟重新探测硬件加速。连续 3 次请求全部失败后，后台索引暂停 60 s 起（指数退避，上限 10 min），用户显式取字始终尝试。失败与恢复都写 `Diagnostics`（含模型缓存目录是否存在）。默认保留硬件加速，**不得**在启动时或定期主动清理模型缓存。
    - **不在启动时预热识别器**：Vision 在进程内第一张含文字的图片上懒加载模型（首次约 13 s、常驻约 30 MB），该加载由截图后的后台索引任务承担，启动阶段不得主动调用 OCR；只有用户显式取字时 `OCRService.isPrepared` 才用于提示「首次识别需加载模型」。
 
 4. **剪贴板隐私与资源预算**：
