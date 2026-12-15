@@ -7,6 +7,10 @@ import UniformTypeIdentifiers
 @MainActor
 enum SuperToolsApp {
     static func main() {
+        // The OCR helper process runs from this same executable and never touches AppKit's run loop.
+        if CommandLine.arguments.contains(OCRWorker.argument) {
+            OCRWorker.run()
+        }
         if CommandLine.arguments.contains("--self-test") {
             SelfTest.run()
             return
@@ -49,7 +53,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     /// When the last capture was started, so the event tap and the Carbon hot
     /// key reporting the same key press start one capture, not two.
     private var lastCaptureTrigger: Date?
-    private let ocr = OCRService()
+    private let ocr = CaptureAppDelegate.makeOCRService()
     private let notice = CopyNotice()
     private var ocrTask: Task<Void, Never>?
     private var copyChain: Task<Result<String?, Error>, Never>?
@@ -67,6 +71,19 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     /// Posted by a second launch so a hidden status item can come back. A menu bar
     /// app without an icon has no other in-app way to reach its preferences.
     private static let showMenuBarRequest = Notification.Name("com.supertools.app.showMenuBar")
+
+    /// Vision runs in a helper process (`SuperTools --ocr-worker`) started on the
+    /// first request, so a recogniser broken by macOS purging its model cache can be
+    /// replaced without restarting the app. The helper is not started at launch.
+    nonisolated static func makeOCRService() -> OCRService {
+        let cacheRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("com.supertools.app", isDirectory: true)
+        guard let executable = Bundle.main.executableURL else {
+            Diagnostics.log("ocr: no executable URL; recognising in process")
+            return OCRService(cacheDirectory: cacheRoot)
+        }
+        return OCRService(engine: OCRWorkerEngine(executableURL: executable), cacheDirectory: cacheRoot)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Diagnostics.log("launch: pid \(ProcessInfo.processInfo.processIdentifier) bundle=\(Bundle.main.bundleIdentifier ?? "nil")")
@@ -723,7 +740,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             do {
                 try Task.checkCancellation()
-                let text = try await ocr.recognize(image)
+                let text = try await ocr.recognize(image, purpose: textOnly ? .interactive : .background)
                 try Task.checkCancellation()
                 guard sequence == ocrSequence else { return }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw OCRFailure.empty }
@@ -743,7 +760,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             } catch {
                 // Indexing an image is best-effort: a picture with no text simply has
                 // nothing to index, so it must not raise a visible error. Only the
-                // explicit text action reports back to the user.
+                // explicit text action reports back to the user; a background failure
+                // is still logged so a broken recogniser does not go unnoticed.
+                if !textOnly, (error as? OCRFailure) != .empty {
+                    Diagnostics.log("ocr: background index failed entry=\(id ?? "nil") \(error.localizedDescription)")
+                }
                 guard textOnly, sequence == ocrSequence, !Task.isCancelled else { return }
                 notice.showRecoverableNotice(title: "取字未完成", message: error.localizedDescription,
                     action: .init(title: "另存为 PNG", symbolName: "square.and.arrow.down") { [weak self] in self?.savePNG(image) })
