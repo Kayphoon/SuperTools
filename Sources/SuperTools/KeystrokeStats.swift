@@ -242,9 +242,10 @@ struct KeystrokeStore {
 /// Reads the system's key-press total once a minute while the switch is on.
 ///
 /// It never sees a key: no event tap, no global monitor, no permission. The system
-/// counts key-down events from hardware only, so the Command+V that
-/// `PasteSynthesizer` posts to the session is not in the total. Auto-repeat, bare
-/// modifier keys and the volume/brightness keys are not in it either.
+/// counts key-down events at the hardware level, so the Command+V that
+/// `PasteSynthesizer` posts to the session is not in the total (software that posts
+/// at `cghidEventTap` is). Auto-repeat, bare modifier keys and the
+/// volume/brightness keys are not in it either.
 @MainActor
 final class KeystrokeCounter {
     private static let interval: TimeInterval = 60

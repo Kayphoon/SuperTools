@@ -262,9 +262,8 @@ struct KeystrokeStatsTests {
 
     // MARK: - The real counter
 
-    /// Runs against the actual window server. The system total must be readable
-    /// without Input Monitoring and must not include keys posted by software.
-    @Test func systemCounterNeedsNoPermission() {
+    /// Runs against the actual window server.
+    @Test func systemCounterOnlyGoesUp() {
         let first = KeystrokeCounter.systemSample()
         let second = KeystrokeCounter.systemSample()
         #expect(second.reading >= first.reading)

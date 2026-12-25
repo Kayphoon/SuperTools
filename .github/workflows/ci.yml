@@ -9,12 +9,8 @@ on:
 
 jobs:
   build-and-test:
-    name: build, test & package (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26]
-    runs-on: ${{ matrix.os }}
+    name: build, test & package (macos-15)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -23,49 +19,8 @@ jobs:
           swift --version
           xcodebuild -version || true
 
-      - name: Temporary SDK workaround
-        run: sed -i '' '/effectIsInteractive/d' Sources/SuperCapture/UI/LiquidGlass.swift
-
       - name: Run unit tests
         run: swift test
-
-      - name: Temporary renders
-        if: always()
-        run: |
-          for f in /tmp/render-*.png; do echo "RENDER $f"; base64 -i "$f" | fold -w 4000 | sed 's/^/B64 /'; done
-
-      - name: Temporary permission probe
-        if: always()
-        run: |
-          mkdir -p /tmp/p/Probe.app/Contents/MacOS
-          cat > /tmp/p/read.swift <<'S'
-          import CoreGraphics
-          import Foundation
-          var out = "listen=\(CGPreflightListenEventAccess()) post=\(CGPreflightPostEventAccess())"
-          for _ in 0..<4 {
-              out += " hid=\(CGEventSource.counterForEventType(.hidSystemState, eventType: .keyDown))"
-              Thread.sleep(forTimeInterval: 2)
-          }
-          try! out.write(toFile: "/tmp/p/out.txt", atomically: true, encoding: .utf8)
-          S
-          cat > /tmp/p/post.swift <<'S'
-          import CoreGraphics
-          let source = CGEventSource(stateID: .hidSystemState)
-          for _ in 0..<7 {
-              CGEvent(keyboardEventSource: source, virtualKey: 90, keyDown: true)?.post(tap: .cghidEventTap)
-              CGEvent(keyboardEventSource: source, virtualKey: 90, keyDown: false)?.post(tap: .cghidEventTap)
-          }
-          S
-          swiftc -o /tmp/p/Probe.app/Contents/MacOS/Probe /tmp/p/read.swift
-          swiftc -o /tmp/p/post /tmp/p/post.swift
-          cat > /tmp/p/Probe.app/Contents/Info.plist <<'S'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.supertools.probe</string><key>CFBundleExecutable</key><string>Probe</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>
-          S
-          codesign -s - --force /tmp/p/Probe.app
-          open -n /tmp/p/Probe.app
-          sleep 3; /tmp/p/post; sleep 8
-          echo "PROBE app without grants: $(cat /tmp/p/out.txt)"
 
       - name: Package & sign macOS app bundle
         run: ./scripts/package-mac.sh --zip
@@ -82,7 +37,7 @@ jobs:
       - name: Upload app bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SuperTools-macos-arm64-${{ matrix.os }}
+          name: SuperTools-macos-arm64
           path: |
             dist/SuperTools-macos-arm64.zip
             dist/SuperTools-macos-arm64.zip.sha256
