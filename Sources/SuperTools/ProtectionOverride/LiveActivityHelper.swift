@@ -58,12 +58,13 @@ enum OverrideAvailability: Equatable {
     /// The right macOS, but the private function is gone.
     case functionMissing
 
+    /// The library is not even opened on an older macOS.
     static let current: OverrideAvailability = resolve(version: SystemVersion.real(),
                                                        hasFunction: LiveActivityHelper.isSupported)
 
-    static func resolve(version: OperatingSystemVersion?, hasFunction: Bool) -> OverrideAvailability {
+    static func resolve(version: OperatingSystemVersion?, hasFunction: @autoclosure () -> Bool) -> OverrideAvailability {
         guard let version, (version.majorVersion, version.minorVersion) >= (27, 3) else { return .unsupportedSystem }
-        return hasFunction ? .available : .functionMissing
+        return hasFunction() ? .available : .functionMissing
     }
 }
 
