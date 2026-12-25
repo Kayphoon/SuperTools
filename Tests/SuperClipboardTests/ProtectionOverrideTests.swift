@@ -326,7 +326,8 @@ struct ProtectionOverridePolicyTests {
     }
 
     @Test func readsWhoUsesTheOverride() throws {
-        #expect(OverrideClients.active(in: try state(["b", "a", "b"])) == ["b", "a"])
+        let data = try state(["b", "a", "b"])
+        #expect(OverrideClients.active(in: data) == ["b", "a"])
         #expect(OverrideClients.active(in: nil) == [])
         #expect(OverrideClients.active(in: Data("x".utf8)) == nil)
         #expect(OverrideClients.normalized("path:/bin/tool") == "/bin/tool")
