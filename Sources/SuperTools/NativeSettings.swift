@@ -126,6 +126,10 @@ struct NativeSettings: Codable, Equatable {
     /// Keep a daily total of key presses. Off until the user asks for it, and
     /// ignored in hosted mode.
     var keystrokeStatsEnabled = false
+    /// Hide the capsule and the fallback icon macOS 27.3 shows while an app uses
+    /// System & App Protection Override, for every app. Changes macOS's own settings,
+    /// so it is off until the user asks for it, and ignored in hosted mode.
+    var hideProtectionOverride = false
 
     mutating func resolveMenuConflicts() {
         if captureShortcut.conflictsWithMenu {
@@ -151,7 +155,7 @@ struct NativeSettings: Codable, Equatable {
         case captureShortcut, historyShortcut, imagePersistenceEnabled,
              clipboardLimitMode, clipboardStorageLimitMB, clipboardHistoryLimit,
              imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates,
-             keystrokeStatsEnabled
+             keystrokeStatsEnabled, hideProtectionOverride
     }
 
     init() {}
@@ -169,7 +173,8 @@ struct NativeSettings: Codable, Equatable {
          hideMenuBarIcon: Bool = false,
          autoCheckUpdates: Bool = true,
          autoDownloadUpdates: Bool = true,
-         keystrokeStatsEnabled: Bool = false) {
+         keystrokeStatsEnabled: Bool = false,
+         hideProtectionOverride: Bool = false) {
         self.captureShortcut = captureShortcut
         self.historyShortcut = historyShortcut
         self.imagePersistenceEnabled = imagePersistenceEnabled
@@ -184,6 +189,7 @@ struct NativeSettings: Codable, Equatable {
         self.autoCheckUpdates = autoCheckUpdates
         self.autoDownloadUpdates = autoDownloadUpdates
         self.keystrokeStatsEnabled = keystrokeStatsEnabled
+        self.hideProtectionOverride = hideProtectionOverride
     }
 
     init(from decoder: Decoder) throws {
@@ -216,6 +222,7 @@ struct NativeSettings: Codable, Equatable {
         autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         autoDownloadUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? true
         keystrokeStatsEnabled = try container.decodeIfPresent(Bool.self, forKey: .keystrokeStatsEnabled) ?? false
+        hideProtectionOverride = try container.decodeIfPresent(Bool.self, forKey: .hideProtectionOverride) ?? false
     }
 }
 

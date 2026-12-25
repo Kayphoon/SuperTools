@@ -11,6 +11,9 @@ enum SuperToolsApp {
         if CommandLine.arguments.contains(OCRWorker.argument) {
             OCRWorker.run()
         }
+        if CommandLine.arguments.contains(LiveActivityHelper.argument) {
+            LiveActivityHelper.run()
+        }
         if CommandLine.arguments.contains("--self-test") {
             SelfTest.run()
             return
@@ -45,6 +48,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     var settingsPanel: SettingsPanel?
     private var updater: Updater?
     private var keystrokes: KeystrokeCounter?
+    private var protection: ProtectionOverrideController?
     private var updateItem: NSMenuItem?
     private let launchAtLogin = LaunchAtLoginController.live
     private let keys = GlobalHotKeys()
@@ -229,6 +233,12 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 settingsPanel.keystrokeProvider = { [weak keystrokes] in keystrokes?.current() ?? KeystrokeTally() }
                 self.keystrokes = keystrokes
                 keystrokes.setEnabled(settings.keystrokeStatsEnabled)
+                let protection = try ProtectionOverrideController()
+                protection.onChange = { [weak self] state in self?.settingsPanel?.protectionState = state }
+                settingsPanel.protectionState = protection.state
+                settingsPanel.onPrepareProtection = { [weak protection] in await protection?.prepare() ?? .cancelled }
+                settingsPanel.onRetryProtection = { [weak protection] in protection?.retry() }
+                self.protection = protection
             }
             installMenu()
             observeShowMenuBarRequest()
@@ -254,6 +264,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             monitor.start()
             updater?.start(autoCheck: settings.autoCheckUpdates, autoDownload: settings.autoDownloadUpdates)
+            protection?.setEnabled(settings.hideProtectionOverride)
             if !isHosted {
                 DispatchQueue.main.async { [weak self] in
                     self?.runInitialPermissionsSetupIfNeeded()
@@ -367,6 +378,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         refreshMenuKeyTap()
         try settingsStore?.save(settings)
         keystrokes?.setEnabled(settings.keystrokeStatsEnabled)
+        protection?.setEnabled(settings.hideProtectionOverride)
         // Turning auto-paste on is the moment to ask: the user just expressed intent,
         // and the prompt is what puts the app into the Accessibility list at all.
         if enablingPaste, !PasteSynthesizer.isTrusted {
@@ -971,6 +983,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menuKeyTap.update(enabled: false, shortcut: settings.captureShortcut)
         updater?.stop()
         keystrokes?.suspend()
+        protection?.stopForTermination()
         history?.close()
         settingsPanel?.close()
         notice.close()

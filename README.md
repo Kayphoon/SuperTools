@@ -28,9 +28,14 @@
   - 只读取 macOS 自带的按键总数（`CGEventSource.counterForEventType`，每分钟一次），不监听键盘事件，不知道也不记录按了哪些键，不需要「输入监控」权限。
   - 只算实体键盘的按下次数：按住不放的连发、单独按修饰键、音量 / 亮度键，以及 SuperTools 自动粘贴发出的 `⌘V` 不算；个别软件在硬件层模拟的按键，系统会一并计入。次数不等于字数，拼音输入法通常要敲好几下才出一个字。
   - 从打开开关那一刻算起。应用没在运行、又分不清是哪天敲的次数不会硬塞给某一天，相关日期标为「至少 N 次」并在格子上加点；没有记录的日期只画空框，和「0 次」区分开。
+- **隐藏「系统与 App 保护覆盖」提示（macOS 27.3+，默认关闭）**
+  - 在偏好设置 → 保护覆盖中打开后，隐藏 App 使用这项权限时菜单栏里的蓝色胶囊，以及胶囊关掉后 `AXVisualSupportAgent` 留下的小图标；登录、唤醒、解锁或菜单栏重启后图标重建时会自动再次移除。
+  - 打开后对所有 App 生效，之后新拿到这项权限的 App 也会自动隐藏。胶囊原本是用来提醒哪个 App 正在用这项权限的，隐藏后要自己到「系统设置 → 隐私与安全性」里查看。
+  - 不需要关闭 SIP，也不需要完全磁盘访问权限。首次打开时在两个系统窗口里分别选中 Control Center 的 `Preferences` 文件夹和 `com.apple.universalaccess.plist`；macOS 可能另外询问是否允许访问其他 App 的数据。已有辅助功能权限（27.3 起系统里叫「系统与App保护覆盖」）时，会顺带核对小图标是否真的消失。
+  - 改动之前先备份原值，关闭开关即恢复，其他 App 的条目不受影响。这项功能依赖 macOS 的私有接口和未公开的设置项，系统更新后可能失效；认不出时会停下，不会硬改。
 - **独立设置窗口与持久化 (`SuperTools`)**
   - 菜单栏提供框选 / 窗口截图、剪贴板历史、清空历史、偏好设置、检查更新（仅独立模式）和退出。屏幕录制尚未授权时，菜单顶部显示打开权限设置的入口。
-  - `偏好设置…`（`Cmd+,`）提供「通用」「快捷键」「剪贴板」「敲键统计」「权限」「关于」分页：支持录制截图、历史和截图确认键，调整图片缓存与上限、自动粘贴和隐藏菜单栏图标，并在独立「权限」页集中查看屏幕录制与辅助功能授权状态、跳转系统设置以及开关开机自启动（基于 `SMAppService.mainApp`）。侧边栏分页采用系统等宽字体、暖纸 `#F6F4ED` / 暖炭 `#221F19`、暖陶土强调 `#C96442` 和暖灰细线。
+  - `偏好设置…`（`Cmd+,`）提供「通用」「快捷键」「剪贴板」「敲键统计」「保护覆盖」「权限」「关于」分页：支持录制截图、历史和截图确认键，调整图片缓存与上限、自动粘贴和隐藏菜单栏图标，并在独立「权限」页集中查看屏幕录制与辅助功能授权状态、跳转系统设置以及开关开机自启动（基于 `SMAppService.mainApp`）。侧边栏分页采用系统等宽字体、暖纸 `#F6F4ED` / 暖炭 `#221F19`、暖陶土强调 `#C96442` 和暖灰细线。
   - 再次打开已运行的 `SuperTools.app` 会直接弹出偏好设置窗口；若菜单栏图标已隐藏，同时自动恢复图标并保存设置。
   - 配置文件以 JSON 持久化于 `~/Library/Application Support/com.supertools.app/settings.json`。敲键统计打开后，每天的总数存在同目录的 `keystrokes.json`（目录 `0700`，文件 `0600`），关闭开关即停止统计并保留已有记录，删除该文件即可清空。
 - **自动更新（自动检查、下载与安装）**
@@ -114,6 +119,7 @@ SuperTools/
 │       ├── KeystrokeGridView.swift
 │       ├── KeystrokeStats.swift
 │       ├── NativeSettings.swift
+│       ├── ProtectionOverride/ # 隐藏 macOS 27.3 保护覆盖胶囊与回退图标
 │       ├── SettingsPanel.swift
 │       └── SuperToolsApp.swift
 ├── Tests/
@@ -124,6 +130,22 @@ SuperTools/
 └── .github/workflows/
     ├── ci.yml                 # Push / PR 自动编译、测试与签名打包校验
     └── release.yml            # v* Tag 自动构建分发包并发布 GitHub Release
+```
+
+---
+
+## 卸载与手动恢复
+
+打开过「隐藏保护覆盖提示」的话，**先在偏好设置里关掉它，再删除 SuperTools**，原来的系统设置会自动恢复。直接退出或删除应用不会恢复：已隐藏的胶囊保持隐藏，小图标可能在下次解锁或登录后回来。
+
+已经删掉应用时，最省事的办法是重新装上 SuperTools，打开一次即可看到开关，关掉它就会按备份恢复（备份在 `~/Library/Application Support/com.supertools.app/protection-override-backup.plist`，恢复成功后自动删除）。也可以手动处理：
+
+1. **胶囊**：在「系统设置 → 隐私与安全性 → 系统与App保护覆盖」里，把相应 App 的实时活动重新打开。
+2. **小图标**：在「系统设置 → 菜单栏」的允许列表里重新允许它，再在终端运行下面两条命令，然后注销并重新登录。备份文件的 `statusItemVisibility` 里若记的不是 `missing`，说明原来就有值，请改写回那个值而不是删除。
+
+```bash
+defaults delete com.apple.accessibility.AXVisualSupportAgent "NSStatusItem VisibleCC Item-0"
+defaults -currentHost delete com.apple.accessibility.AXVisualSupportAgent "NSStatusItem VisibleCC Item-0"
 ```
 
 ---
@@ -158,4 +180,4 @@ SUPERTOOLS_VERSION=0.1.0 ./scripts/package-mac.sh --zip
 
 ## 许可证
 
-MIT License，详见 [LICENSE](LICENSE)。
+MIT License，详见 [LICENSE](LICENSE)。改写自其他项目的代码见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

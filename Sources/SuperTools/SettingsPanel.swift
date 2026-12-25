@@ -13,7 +13,7 @@ import SuperClipboard
 @MainActor
 final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     private enum Section: Int, CaseIterable {
-        case general, shortcuts, clipboard, keystrokes, permissions, about
+        case general, shortcuts, clipboard, keystrokes, protection, permissions, about
 
         var title: String {
             switch self {
@@ -21,6 +21,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             case .shortcuts: return "快捷键"
             case .clipboard: return "剪贴板"
             case .keystrokes: return "敲键统计"
+            case .protection: return "保护覆盖"
             case .permissions: return "权限"
             case .about: return "关于"
             }
@@ -32,6 +33,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             case .shortcuts: return "keyboard"
             case .clipboard: return "doc.on.clipboard"
             case .keystrokes: return "square.grid.3x3"
+            case .protection: return "eye.slash"
             case .permissions: return "lock.shield"
             case .about: return "info.circle"
             }
@@ -43,6 +45,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             case .shortcuts: return "全局快捷键，以及截图后和历史里共用的确认键，都可以重新录制。"
             case .clipboard: return "图片原图缓存与历史上限设置。"
             case .keystrokes: return "每天敲了多少次键盘，一天一格。"
+            case .protection: return "macOS 27.3 起，App 使用「系统与 App 保护覆盖」时菜单栏里的提示。"
             case .permissions: return "屏幕录制、辅助功能与开机自启动。"
             case .about: return ""
             }
@@ -390,6 +393,12 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private let keystrokeSwitch = NSSwitch()
     private let keystrokeTodayLabel = NSTextField(labelWithString: "")
     private let keystrokeGrid = KeystrokeGridView(emptyFill: SettingsPanel.keycap, outline: SettingsPanel.hairline)
+    private let protectionSwitch = NSSwitch()
+    private let protectionFootnote = NSTextField(wrappingLabelWithString: "")
+    private let protectionStatus = NSTextField(labelWithString: "")
+    private let protectionDetail = NSTextField(wrappingLabelWithString: "")
+    private let protectionButton = NSButton(title: "授权…", target: nil, action: nil)
+    private var isPreparingProtection = false
     private let limitModeControl = ModeSegmentedControl()
     private let limitRowTitleLabel = NSTextField(labelWithString: "")
     private let limitRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
@@ -425,8 +434,18 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     var storageProvider: (() -> ClipboardStore.StorageUsage?)?
     /// Wired by the app delegate to the keystroke counter; reads up to now.
     var keystrokeProvider: (() -> KeystrokeTally)?
-    /// Hosted mode has no status menu of its own to report in and never counts.
-    private var sections: [Section] { Section.allCases.filter { !isHosted || $0 != .keystrokes } }
+    /// Kept up to date by the app delegate.
+    var protectionState = ProtectionOverrideState(availability: .unsupportedSystem) {
+        didSet { refreshProtection() }
+    }
+    /// Asks for the access the feature needs before it is turned on.
+    var onPrepareProtection: (() async -> ProtectionOverrideController.Preparation)?
+    var onRetryProtection: (() -> Void)?
+    /// Hosted mode neither counts key presses nor changes macOS's settings, so it
+    /// has no pages for them.
+    private var sections: [Section] {
+        Section.allCases.filter { !isHosted || ($0 != .keystrokes && $0 != .protection) }
+    }
 
     init(settings: NativeSettings = NativeSettings(), isHosted: Bool = false) {
         self.settings = settings
@@ -581,6 +600,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         case .shortcuts: views.append(contentsOf: buildShortcutCards())
         case .clipboard: views.append(buildClipboardCard())
         case .keystrokes: views.append(buildKeystrokeCard())
+        case .protection: views.append(buildProtectionCard())
         case .permissions: views.append(buildPermissionsCard())
         case .about: views.append(buildAboutCard())
         }
@@ -949,6 +969,28 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         ])
     }
 
+    private func buildProtectionCard() -> NSView {
+        protectionSwitch.target = self
+        protectionSwitch.action = #selector(toggleProtection)
+        protectionSwitch.setAccessibilityIdentifier("protection.switch")
+        protectionButton.setAccessibilityIdentifier("protection.action")
+
+        let controls = NSStackView(views: [
+            keycap(protectionStatus),
+            recordButton(protectionButton, action: #selector(repairProtection))
+        ])
+        controls.orientation = .horizontal
+        controls.spacing = 8
+        controls.alignment = .centerY
+        controls.detachesHiddenViews = true
+
+        return card(rows: [
+            row(titleLabel: NSTextField(labelWithString: "隐藏保护覆盖提示"),
+                footnoteLabel: protectionFootnote, control: protectionSwitch),
+            row(titleLabel: NSTextField(labelWithString: "状态"), footnoteLabel: protectionDetail, control: controls)
+        ])
+    }
+
     private func buildAboutCard() -> NSView {
         let icon = NSImageView(image: NSApp.applicationIconImage ?? NSImage())
         icon.imageScaling = .scaleProportionallyUpOrDown
@@ -1088,6 +1130,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         limitModeControl.select(settings.clipboardLimitMode, notify: false)
         refreshLimitRow()
         refreshStorage()
+        refreshProtection()
         refreshKeystrokes()
     }
 
@@ -1103,6 +1146,49 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             ? tally.todayText(now, calendar: calendar)
             : "统计已关闭"
         keystrokeGrid.show(tally, now: now, calendar: calendar)
+    }
+
+    private func refreshProtection() {
+        let isOn = settings.hideProtectionOverride
+        protectionSwitch.state = isOn || isPreparingProtection ? .on : .off
+        // Off must stay reachable even if a macOS update took the function away.
+        protectionSwitch.isEnabled = !isPreparingProtection && (isOn || protectionState.canToggle)
+        setFootnote(protectionFootnote, text: Self.protectionFootnote(protectionState.availability))
+        let status = Self.protectionStatus(protectionState, isOn: isOn)
+        protectionStatus.stringValue = status.title
+        protectionStatus.textColor = protectionState.phase == .active ? .labelColor : .secondaryLabelColor
+        setFootnote(protectionDetail, text: status.detail)
+        protectionButton.title = protectionState.phase == .restoreFailed ? "重试" : "授权…"
+        protectionButton.isHidden = protectionState.phase != .needsAccess && protectionState.phase != .restoreFailed
+        protectionButton.isEnabled = !isPreparingProtection
+        styleRecordButton(protectionButton, active: false)
+    }
+
+    static func protectionFootnote(_ availability: OverrideAvailability) -> String {
+        switch availability {
+        case .available: return "对所有 App 隐藏蓝色胶囊和小图标，关掉即恢复原设置。打开后，新的 App 拿到这项权限时也不会再显示胶囊。"
+        case .unsupportedSystem: return "需要 macOS 27.3 或更新的系统。"
+        case .functionMissing: return "这个版本的 macOS 没有所需的接口，暂时用不了。"
+        }
+    }
+
+    static func protectionStatus(_ state: ProtectionOverrideState, isOn: Bool) -> (title: String, detail: String) {
+        switch state.phase {
+        case .off where isOn: return ("未运行", "这个系统上用不了，关掉开关会恢复原来的设置。")
+        case .off: return ("未开启", "没有改动任何系统设置。")
+        case .working: return ("处理中", "正在写入设置。")
+        case .active:
+            switch state.isIconGone {
+            case true?: return ("已开启", "胶囊已隐藏，小图标也不在了。")
+            case false?: return ("处理中", "胶囊已隐藏，小图标还在，会接着处理。")
+            case nil: return ("已开启", "胶囊已隐藏，小图标没法确认是否消失。")
+            }
+        case .needsAccess: return ("缺授权", "macOS 没让 SuperTools 改这两处设置，请重新授权。")
+        case .unknownFormat: return ("已停下", "系统设置的格式变了，为安全起见不再改动。")
+        case .backupUnusable: return ("已停下", "原设置的备份读写失败，为安全起见不再改动。")
+        case .restoring: return ("恢复中", "正在恢复原来的设置。")
+        case .restoreFailed: return ("没恢复完", "备份还在。点「重试」，重新授权后会接着恢复。")
+        }
     }
 
     func refreshPermissions() {
@@ -1275,6 +1361,62 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
 
     func selectKeystrokesSection() {
         selectSection(.keystrokes)
+    }
+
+    @objc private func toggleProtection() {
+        stopRecording()
+        guard protectionSwitch.state == .on else {
+            var updated = settings
+            updated.hideProtectionOverride = false
+            applyUpdatedSettings(updated, message: "已关闭，正在恢复原来的设置")
+            return
+        }
+        prepareProtection { [weak self] in
+            guard let self else { return }
+            var updated = self.settings
+            updated.hideProtectionOverride = true
+            self.applyUpdatedSettings(updated, message: "已开启")
+        }
+    }
+
+    @objc private func repairProtection() {
+        stopRecording()
+        prepareProtection { [weak self] in self?.onRetryProtection?() }
+    }
+
+    /// Runs `body` once SuperTools has access to both locations. Until then
+    /// nothing has been changed, and cancelling leaves it that way.
+    private func prepareProtection(then body: @escaping () -> Void) {
+        guard !isPreparingProtection, let onPrepareProtection else {
+            refreshUI()
+            return
+        }
+        isPreparingProtection = true
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.stringValue = "macOS 询问时请点「允许」"
+        refreshUI()
+        Task { @MainActor [weak self] in
+            let result = await onPrepareProtection()
+            guard let self else { return }
+            self.isPreparingProtection = false
+            self.statusLabel.stringValue = ""
+            self.refreshUI()
+            switch result {
+            case .ready:
+                body()
+            case .cancelled:
+                self.statusLabel.stringValue = "没有授权，什么都没改"
+            case .failed(let failure):
+                self.statusLabel.textColor = .systemRed
+                self.statusLabel.stringValue = failure == .noAccess
+                    ? "macOS 没有放行，什么都没改。请再试一次。"
+                    : "读不懂这个版本的系统设置，什么都没改。"
+            }
+        }
+    }
+
+    func selectProtectionSection() {
+        selectSection(.protection)
     }
 
     func selectGeneralSection() {
