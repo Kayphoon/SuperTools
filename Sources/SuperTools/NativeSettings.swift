@@ -111,8 +111,8 @@ struct NativeSettings: Codable, Equatable {
     var imageKey: ActionKey = .imageDefault
     var textKey: ActionKey = .textDefault
     /// Paste the selected history entry straight into the app the panel was opened
-    /// from. Needs Accessibility; off by default so a fresh install asks nothing.
-    var pasteOnSelect = false
+    /// from. Needs Accessibility; without the grant the entry is only copied.
+    var pasteOnSelect = true
     /// Retained for older settings files and the hosted JSON protocol only.
     var keepMenusOpen = false
     /// Keep every hotkey working but stop drawing the status item. A menu bar app
@@ -160,7 +160,7 @@ struct NativeSettings: Codable, Equatable {
          clipboardHistoryLimit: Int = ClipboardLimits.defaultLimit,
          imageKey: ActionKey = .imageDefault,
          textKey: ActionKey = .textDefault,
-         pasteOnSelect: Bool = false,
+         pasteOnSelect: Bool = true,
          keepMenusOpen: Bool = false,
          hideMenuBarIcon: Bool = false,
          autoCheckUpdates: Bool = true,
@@ -199,13 +199,57 @@ struct NativeSettings: Codable, Equatable {
         } else {
             clipboardLimitMode = .space
         }
-        imageKey = try container.decodeIfPresent(ActionKey.self, forKey: .imageKey) ?? .imageDefault
-        textKey = try container.decodeIfPresent(ActionKey.self, forKey: .textKey) ?? .textDefault
-        pasteOnSelect = try container.decodeIfPresent(Bool.self, forKey: .pasteOnSelect) ?? false
+        // When only one key is given, the other must not default to the same key.
+        let decodedImageKey = try container.decodeIfPresent(ActionKey.self, forKey: .imageKey)
+        let decodedTextKey = try container.decodeIfPresent(ActionKey.self, forKey: .textKey)
+        imageKey = decodedImageKey ?? (decodedTextKey == .imageDefault ? .textDefault : .imageDefault)
+        textKey = decodedTextKey ?? (decodedImageKey == .textDefault ? .imageDefault : .textDefault)
+        pasteOnSelect = try container.decodeIfPresent(Bool.self, forKey: .pasteOnSelect) ?? true
         keepMenusOpen = try container.decodeIfPresent(Bool.self, forKey: .keepMenusOpen) ?? false
         hideMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? false
         autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         autoDownloadUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? true
+    }
+}
+
+/// `settings.json` on disk: the settings plus the revision of the built-in
+/// defaults they were saved under. The revision stays out of `NativeSettings`
+/// because the hosted JSON protocol shares that type.
+///
+/// Every save writes every field, so an old file holds the old defaults even if
+/// the user never touched them. Files without a revision adopt the new defaults
+/// once; anything saved afterwards is the user's own choice and is left alone.
+private struct StoredSettings: Codable {
+    /// 1: Space copies the image and Return the text (was the reverse), and
+    /// picking a history entry pastes it (was copy only).
+    static let currentDefaultsRevision = 1
+
+    private enum CodingKeys: String, CodingKey { case defaultsRevision }
+
+    var settings: NativeSettings
+
+    init(_ settings: NativeSettings) { self.settings = settings }
+
+    init(from decoder: Decoder) throws {
+        settings = try NativeSettings(from: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let revision = try container.decodeIfPresent(Int.self, forKey: .defaultsRevision) ?? 0
+        if revision < 1 {
+            // Only the exact old pair is a default; a pair with a recorded key stays.
+            let returnKey = ActionKey(keyCode: 36, modifiers: 0)
+            let spaceKey = ActionKey(keyCode: 49, modifiers: 0)
+            if settings.imageKey == returnKey, settings.textKey == spaceKey {
+                settings.imageKey = .imageDefault
+                settings.textKey = .textDefault
+            }
+            settings.pasteOnSelect = true
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try settings.encode(to: encoder)
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(Self.currentDefaultsRevision, forKey: .defaultsRevision)
     }
 }
 
@@ -240,7 +284,7 @@ struct SettingsStore {
     func load() throws -> NativeSettings {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return NativeSettings() }
         let data = try Data(contentsOf: fileURL)
-        let settings = try JSONDecoder().decode(NativeSettings.self, from: data)
+        let settings = try JSONDecoder().decode(StoredSettings.self, from: data).settings
         try settings.validate()
         return settings
     }
@@ -253,7 +297,7 @@ struct SettingsStore {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(settings)
+        let data = try encoder.encode(StoredSettings(settings))
         try data.write(to: fileURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
     }

@@ -598,7 +598,7 @@ struct ClipboardTests {
                          charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode)!
     }
 
-    @Test func testActionKeysDefaultToReturnAndSpaceAndPersist() throws {
+    @Test func testActionKeysDefaultToSpaceAndReturnAndPersist() throws {
         let directory = temporaryDirectory()
         defer { cleanup(directory) }
         let fileURL = directory.appendingPathComponent("settings.json")
@@ -607,14 +607,217 @@ struct ClipboardTests {
         let defaults = try store.load()
         #expect(defaults.imageKey == .imageDefault)
         #expect(defaults.textKey == .textDefault)
-        #expect(defaults.imageKey.keyCode == 36)
-        #expect(defaults.textKey.keyCode == 49)
+        #expect(defaults.imageKey.keyCode == 49)
+        #expect(defaults.textKey.keyCode == 36)
+        #expect(defaults.pasteOnSelect)
 
+        // Choosing the former defaults, or turning pasting off, on this build sticks.
         var custom = defaults
-        custom.imageKey = ActionKey(keyCode: 49, modifiers: 0)
-        custom.textKey = ActionKey(keyCode: 36, modifiers: 0)
+        custom.imageKey = ActionKey(keyCode: 36, modifiers: 0)
+        custom.textKey = ActionKey(keyCode: 49, modifiers: 0)
+        custom.pasteOnSelect = false
         try store.save(custom)
         #expect(try store.load() == custom)
+        try store.save(store.load())
+        #expect(try store.load() == custom)
+    }
+
+    @Test func testSettingsSavedByOlderBuildsAdoptTheNewKeyDefaultsOnce() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fileURL = directory.appendingPathComponent("settings.json")
+        let store = SettingsStore(fileURL: fileURL)
+        let returnKey = ActionKey(keyCode: 36, modifiers: 0)
+        let spaceKey = ActionKey(keyCode: 49, modifiers: 0)
+
+        /// What builds up to v0.1.19 wrote: every field, no defaults revision.
+        func loadLegacy(image: ActionKey, text: ActionKey, paste: Bool) throws -> NativeSettings {
+            var old = NativeSettings(clipboardStorageLimitMB: 300)
+            old.imageKey = image
+            old.textKey = text
+            old.pasteOnSelect = paste
+            try JSONEncoder().encode(old).write(to: fileURL)
+            return try store.load()
+        }
+
+        let untouched = try loadLegacy(image: returnKey, text: spaceKey, paste: false)
+        #expect(untouched.imageKey == spaceKey)
+        #expect(untouched.textKey == returnKey)
+        #expect(untouched.pasteOnSelect)
+        #expect(untouched.clipboardStorageLimitMB == 300)
+
+        // Someone who had already swapped them keeps exactly what they had.
+        let swapped = try loadLegacy(image: spaceKey, text: returnKey, paste: true)
+        #expect(swapped.imageKey == spaceKey)
+        #expect(swapped.textKey == returnKey)
+
+        // A recorded key means the pair was chosen, so neither half moves.
+        let commandT = ActionKey(keyCode: 17, modifiers: 256)
+        let recorded = try loadLegacy(image: returnKey, text: commandT, paste: true)
+        #expect(recorded.imageKey == returnKey)
+        #expect(recorded.textKey == commandT)
+    }
+
+    @Test func testSettingsWithOnlyOneActionKeyStayValid() throws {
+        for json in [#"{"imageKey":{"keyCode":36,"modifiers":0}}"#, #"{"textKey":{"keyCode":49,"modifiers":0}}"#] {
+            let decoded = try JSONDecoder().decode(NativeSettings.self, from: Data(json.utf8))
+            #expect(decoded.imageKey.keyCode == 36)
+            #expect(decoded.textKey.keyCode == 49)
+            try decoded.validate()
+        }
+    }
+
+    private func typedKey(_ keyCode: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags = [],
+                          repeating: Bool = false) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                         windowNumber: 0, context: nil, characters: characters,
+                         charactersIgnoringModifiers: characters, isARepeat: repeating, keyCode: keyCode)!
+    }
+
+    @Test @MainActor func testHistoryKeysFollowTheCaptureConfirmKeys() {
+        let space = typedKey(49, " "), enter = typedKey(36, "\r"), keypadEnter = typedKey(76, "\u{3}")
+        var context = HistoryPanel.KeyContext()
+        #expect(HistoryPanel.keyCommand(for: space, context: context) == .copyPrimary)
+        #expect(HistoryPanel.keyCommand(for: enter, context: context) == .copyText)
+        #expect(HistoryPanel.keyCommand(for: keypadEnter, context: context) == .copyText)
+
+        // Re-recorded keys apply here too; Shift+Return always takes the text.
+        context.imageKey = ActionKey(keyCode: 36, modifiers: 0)
+        context.textKey = ActionKey(keyCode: 49, modifiers: 0)
+        #expect(HistoryPanel.keyCommand(for: space, context: context) == .copyText)
+        #expect(HistoryPanel.keyCommand(for: enter, context: context) == .copyPrimary)
+        #expect(HistoryPanel.keyCommand(for: typedKey(36, "\r", .shift), context: context) == .copyText)
+
+        #expect(HistoryPanel.keyCommand(for: typedKey(18, "1", .command), context: context) == .quickPick(0))
+        // Holding a confirm key acts once.
+        #expect(HistoryPanel.keyCommand(for: typedKey(49, " ", repeating: true), context: context) == .ignoreRepeat)
+        // Arrows and Escape stay with the panel even if recorded as confirm keys.
+        context.imageKey = ActionKey(keyCode: 53, modifiers: 0)
+        #expect(HistoryPanel.keyCommand(for: typedKey(53, "\u{1b}"), context: context) == nil)
+    }
+
+    @Test @MainActor func testHistorySpaceTypesWhileSearchingAndConfirmsAfterNavigation() {
+        let space = typedKey(49, " "), enter = typedKey(36, "\r")
+        var context = HistoryPanel.KeyContext(query: "release")
+        // Typing a query: Space is a character, Return still confirms.
+        #expect(HistoryPanel.keyCommand(for: space, context: context) == nil)
+        #expect(HistoryPanel.keyCommand(for: typedKey(49, " ", repeating: true), context: context) == nil)
+        #expect(HistoryPanel.keyCommand(for: enter, context: context) == .copyText)
+        // Up or Down picked a row, so Space confirms again.
+        context.hasNavigated = true
+        #expect(HistoryPanel.keyCommand(for: space, context: context) == .copyPrimary)
+
+        // An input method composing pinyin owns Space, Return, Backspace and digits.
+        context.hasMarkedText = true
+        for event in [space, enter, typedKey(51, "\u{7f}"), typedKey(18, "1")] {
+            #expect(HistoryPanel.keyCommand(for: event, context: context) == nil)
+        }
+
+        // A letter recorded as a confirm key must still be able to start a search.
+        context = HistoryPanel.KeyContext(imageKey: ActionKey(keyCode: 8, modifiers: 0))
+        #expect(HistoryPanel.keyCommand(for: typedKey(8, "c"), context: context) == nil)
+        context.hasNavigated = true
+        #expect(HistoryPanel.keyCommand(for: typedKey(8, "c"), context: context) == .copyPrimary)
+
+        // Space presses the button that has keyboard focus.
+        context = HistoryPanel.KeyContext(isEditingSearch: false, isControlFocused: true)
+        #expect(HistoryPanel.keyCommand(for: space, context: context) == nil)
+    }
+
+    @Test @MainActor func testHistoryBackspaceNeverDeletesRecords() throws {
+        for query in ["", "release"] {
+            for navigated in [false, true] {
+                var context = HistoryPanel.KeyContext(query: query, hasNavigated: navigated)
+                for editing in [true, false] {
+                    context.isEditingSearch = editing
+                    for repeating in [false, true] {
+                        #expect(HistoryPanel.keyCommand(for: typedKey(51, "\u{7f}", repeating: repeating), context: context) == nil)
+                        #expect(HistoryPanel.keyCommand(for: typedKey(117, "\u{f728}", repeating: repeating), context: context) == nil)
+                    }
+                }
+                #expect(HistoryPanel.keyCommand(for: typedKey(51, "\u{7f}", .command), context: context) == .delete)
+                // Holding Command+Backspace deletes one record, not the whole list.
+                #expect(HistoryPanel.keyCommand(for: typedKey(51, "\u{7f}", .command, repeating: true), context: context) == .ignoreRepeat)
+            }
+        }
+
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        let store = try ClipboardStore(directory: directory)
+        for text in ["one", "two", "three"] { store.recordText(text) }
+        let panel = HistoryPanel(store: store, monitor: PasteboardMonitor(store: store))
+        panel.reload()
+        #expect(!panel.handleKeyDown(typedKey(51, "\u{7f}")))
+        // The field editor's own command must not fall through to a delete either.
+        #expect(!panel.control(NSTextField(), textView: NSTextView(), doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+        #expect(store.entries.count == 3)
+        #expect(panel.handleKeyDown(typedKey(51, "\u{7f}", .command)))
+        #expect(store.entries.compactMap(\.text) == ["two", "one"])
+    }
+
+    @Test @MainActor func testHistoryKeysCopyImageOrTextThenPaste() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        let store = try ClipboardStore(directory: directory)
+        try store.setImagePersistenceEnabled(true)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let monitor = PasteboardMonitor(store: store, pasteboard: pasteboard)
+        let indexed = try #require(try store.recordImage(image(7)))
+        try store.attachOCR("indexed text", to: indexed)
+
+        let panel = HistoryPanel(store: store, monitor: monitor)
+        panel.pasteOnSelect = true
+        var pastes = 0
+        panel.onAutoPaste = { _ in pastes += 1 }
+        panel.reload()
+
+        // Space: the image itself.
+        #expect(panel.handleKeyDown(typedKey(49, " ")))
+        #expect(pasteboard.data(forType: .png) != nil)
+        #expect(pastes == 1)
+
+        // Return: its recognised text.
+        #expect(panel.handleKeyDown(typedKey(36, "\r")))
+        #expect(pasteboard.string(forType: .string) == "indexed text")
+        #expect(pastes == 2)
+
+        // An image that was never indexed is recognised first, then pasted once.
+        let fresh = try #require(try store.recordImage(image(8)))
+        let entry = try #require(store.entries.first { $0.id == fresh })
+        #expect(HistoryPanel.copyAction(for: entry, preferTextOnly: true) == .recognizeText)
+        var finish: (@MainActor (Result<String, Error>) -> Void)?
+        var requests = 0
+        panel.onRecognizeText = { requested, completion in
+            #expect(requested.id == fresh)
+            requests += 1
+            finish = completion
+        }
+        panel.setFilter(.image)
+        panel.reload()
+        #expect(panel.control(NSTextField(), textView: NSTextView(), doCommandBy: #selector(NSResponder.moveUp(_:))))
+        try #require(panel.selectedEntryID == fresh)
+        #expect(panel.handleKeyDown(typedKey(36, "\r")))
+        #expect(panel.handleKeyDown(typedKey(36, "\r")))
+        #expect(requests == 1)
+        #expect(pastes == 2)
+        finish?(.success("fresh text"))
+        #expect(pasteboard.string(forType: .string) == "fresh text")
+        #expect(pastes == 3)
+        finish?(.success("late duplicate"))
+        #expect(pastes == 3)
+    }
+
+    @Test func testHistoryHintsNameTheKeysThatWorkNow() {
+        var hints = HistoryActionHints(pasteOnSelect: true)
+        #expect(hints.imageHint == "空格 粘贴图片 · ↩ 粘贴文字")
+        #expect(hints.textEntryHint == "空格 / ↩ 复制并粘贴")
+        // While a query is being typed Space needs an arrow key first.
+        hints.primary.needsNavigation = true
+        #expect(hints.imageHint == "↩ 粘贴文字 · ↑↓ 后空格 粘贴图片")
+        #expect(hints.textEntryHint == "↩ 复制并粘贴")
+        #expect(HistoryActionHints().imageHint == "空格 复制图片 · ↩ 复制文字")
     }
 
     @Test func testActionKeyMatchingHonoursModifiersAndKeypadEnter() {
@@ -812,7 +1015,7 @@ struct ClipboardTests {
             #expect(ranges[1] == NSRange(location: 8, length: 3))
             #expect(EntryFormat.matchRanges(of: "   ", in: "Abc").isEmpty)
 
-            // Uncached image with OCR degrades gracefully to copying OCR text on Return.
+            // Uncached image with OCR degrades gracefully to copying OCR text.
             let uncachedOCR = try #require(store.entries.first(where: { $0.id == imgWithOCR }))
             #expect(HistoryPanel.copyAction(for: uncachedOCR, preferTextOnly: false) == .copyOCRText("Release notes 16,384 px", degradedFromUncachedImage: true))
             #expect(HistoryPanel.copyAction(for: uncachedOCR, preferTextOnly: true) == .copyOCRText("Release notes 16,384 px", degradedFromUncachedImage: false))
@@ -825,7 +1028,7 @@ struct ClipboardTests {
                 Issue.record("Expected unavailable decision for uncached image with no OCR text")
             }
 
-            // Cached image copies original on Return, OCR on Shift+Return.
+            // Cached image copies the original on the image key, OCR on the text key.
             try store.setImagePersistenceEnabled(true)
             let cachedImgID = try #require(try store.recordImage(image(5)))
             try store.attachOCR("Cached OCR", to: cachedImgID)
@@ -889,14 +1092,15 @@ struct ClipboardTests {
                 hasCopyableText: false
             ) == nil)
 
-            // Expanded state with default Space textKey: bare Space opens Quick Look;
+            // Expanded state with a Space textKey: bare Space opens Quick Look;
             // Shift+Return and Command+C fall back to triggering OCR.
+            let spaceKey = ActionKey(keyCode: 49, modifiers: 0)
             #expect(CopyNotice.resolveExpandedCommand(
                 phase: .expanded,
                 quickLookVisible: false,
                 keyCode: 49,
                 modifierFlags: [],
-                ocrActionKey: .textDefault,
+                ocrActionKey: spaceKey,
                 hasImage: true,
                 hasOCR: true,
                 hasSave: true,
@@ -908,7 +1112,7 @@ struct ClipboardTests {
                 quickLookVisible: false,
                 keyCode: 36,
                 modifierFlags: .shift,
-                ocrActionKey: .textDefault,
+                ocrActionKey: spaceKey,
                 hasImage: true,
                 hasOCR: true,
                 hasSave: true,
@@ -920,15 +1124,27 @@ struct ClipboardTests {
                 quickLookVisible: false,
                 keyCode: 8,
                 modifierFlags: .command,
-                ocrActionKey: .textDefault,
+                ocrActionKey: spaceKey,
                 hasImage: true,
                 hasOCR: true,
                 hasSave: true,
                 hasCopyableText: false
             ) == .runOCR)
 
-            // Expanded state with custom Enter textKey: Enter triggers OCR directly.
-            let enterKey = ActionKey(keyCode: 36, modifiers: 0)
+            // Expanded state with the default Enter textKey: Enter triggers OCR directly,
+            // and Shift+Return keeps working beside it.
+            let enterKey = ActionKey.textDefault
+            #expect(CopyNotice.resolveExpandedCommand(
+                phase: .expanded,
+                quickLookVisible: false,
+                keyCode: 36,
+                modifierFlags: .shift,
+                ocrActionKey: enterKey,
+                hasImage: true,
+                hasOCR: true,
+                hasSave: true,
+                hasCopyableText: false
+            ) == .runOCR)
             #expect(CopyNotice.resolveExpandedCommand(
                 phase: .expanded,
                 quickLookVisible: false,

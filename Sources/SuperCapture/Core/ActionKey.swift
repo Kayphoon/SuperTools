@@ -1,18 +1,19 @@
 import AppKit
 import Carbon
 
-/// A key press that confirms a capture, with or without modifiers.
+/// A key press that confirms a capture or picks a clipboard history entry, with
+/// or without modifiers.
 ///
 /// Unlike `NativeShortcut` (a system-wide hotkey, which must carry a real
 /// modifier so it cannot swallow ordinary typing), an action key is read only
-/// while the capture overlay owns the keyboard, so plain `Return` and `Space`
-/// are both legal and are the defaults.
+/// while the capture overlay or the history panel owns the keyboard, so plain
+/// `Space` and `Return` are both legal and are the defaults.
 public struct ActionKey: Codable, Hashable {
     public let keyCode: Int
     public let modifiers: Int
 
-    public static let imageDefault = ActionKey(keyCode: 36, modifiers: 0) // Return
-    public static let textDefault = ActionKey(keyCode: 49, modifiers: 0)  // Space
+    public static let imageDefault = ActionKey(keyCode: 49, modifiers: 0) // Space
+    public static let textDefault = ActionKey(keyCode: 36, modifiers: 0)  // Return
 
     /// Key codes that only exist to modify other keys.
     private static let modifierKeyCodes: Set<Int> = [55, 56, 57, 58, 59, 60, 61, 62, 63]

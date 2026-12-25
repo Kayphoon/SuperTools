@@ -108,7 +108,7 @@ public final class OverlayWindowController {
     }
 
     /// Confirmation keys, configured by the host and read only while the overlay
-    /// owns the keyboard. Defaults: Return copies the image, Space copies OCR text.
+    /// owns the keyboard. Defaults: Space copies the image, Return copies OCR text.
     public var imageKey = ActionKey.imageDefault
     public var textKey = ActionKey.textDefault
     var isDragging: Bool { gesture != nil }
