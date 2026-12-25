@@ -82,13 +82,25 @@ struct SystemOverridePreferences: OverridePreferences {
     func writeHiddenClients(_ clients: [String]?) -> Bool {
         let arguments: [String]
         if let clients {
-            arguments = ["write", universalAccessDomain, OverrideTarget.hiddenClientsKey, "-array"] + clients
+            arguments = ["write", universalAccessDomain, OverrideTarget.hiddenClientsKey, Self.arrayArgument(clients)]
         } else {
             arguments = ["delete", universalAccessDomain, OverrideTarget.hiddenClientsKey]
         }
         guard Self.run("/usr/bin/defaults", arguments).status == 0 else { return false }
         notify_post(OverrideTarget.hiddenClientsChanged)
         return true
+    }
+
+    /// `defaults` parses every value as a property list and refuses a plain string
+    /// such as "/Applications/Some App (Beta).app", so hand it the list as XML.
+    static func arrayArgument(_ strings: [String]) -> String {
+        let items = strings.map { string -> String in
+            let escaped = string.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            return "<string>\(escaped)</string>"
+        }
+        return "<array>\(items.joined())</array>"
     }
 
     // MARK: - Fallback icon

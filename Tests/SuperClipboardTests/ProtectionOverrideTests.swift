@@ -686,12 +686,14 @@ struct SystemOverridePreferencesTests {
         #expect(throws: TrackedApplications.ListError.self) { try preferences.trackedApplications() }
         let list = try TrackedApplications.encode(entry("com.example.other", allowed: true))
         #expect(preferences.writeTrackedApplications(list))
-        #expect(preferences.writeHiddenClients(["com.user.hidden", "/Applications/Some App (Beta).app/tool"]))
+        // Ids can be paths, with anything in them.
+        let others = ["com.user.hidden", "/Applications/Some App (Beta).app/tool", "/Applications/截图 & \"标注\" <1>/工具", "12"]
+        #expect(preferences.writeHiddenClients(others))
 
         let store = OverrideBackupStore(fileURL: directory.appendingPathComponent("backup.plist"))
         let editor = OverrideSettingsEditor(preferences: preferences, store: store)
         #expect(try editor.setLiveActivity(hidden: true, clients: ["a"])
-                == ["com.user.hidden", "/Applications/Some App (Beta).app/tool", "a"])
+                == others + ["a"])
         try editor.turnOffIcon(leaveAllowed: false)
         #expect(editor.isIconAllowed() == false)
         for scope in OverrideVisibilityScope.allCases {
@@ -699,7 +701,7 @@ struct SystemOverridePreferencesTests {
         }
 
         try editor.restore()
-        #expect(try editor.snapshot().hidden == ["com.user.hidden", "/Applications/Some App (Beta).app/tool"])
+        #expect(try editor.snapshot().hidden == others)
         let restored = try TrackedApplications.decode(preferences.trackedApplications())
         #expect(equal(restored, entry("com.example.other", allowed: true)))
         for scope in OverrideVisibilityScope.allCases {
