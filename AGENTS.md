@@ -13,6 +13,8 @@
 | `Sources/SuperClipboard/Monitor/` | 250 ms `changeCount` 剪贴板轮询与敏感类型过滤（`PasteboardMonitor`） |
 | `Sources/SuperClipboard/Storage/` | 内存 LRU 历史仓库（`ClipboardStore`）与有界图片磁盘缓存（`ImageDiskCache`） |
 | `Sources/SuperTools/` | 菜单栏宿主（`SuperToolsApp`）、Carbon 全局热键（`GlobalHotKeys`）、历史面板（`HistoryPanel`）、设置窗口（`SettingsPanel`）、自动更新器（`Updater` / `UpdatePrompt`）与配置持久化（`NativeSettings` / `SettingsStore`） |
+| `Sources/SuperTools/ProtectionOverride/` | 隐藏 macOS 27.3「系统与 App 保护覆盖」胶囊与回退图标：总控（`ProtectionOverrideController`）、系统设置的备份 / 修改 / 恢复（`OverrideSettingsEditor`、`OverrideBackup`）、图标时机判断（`OverrideIconTracker` 纯状态机，`FallbackIconKeeper` 执行）、统一日志（`OverrideLogStream`）、文件授权（`OverrideFileAccess`） |
+| `THIRD_PARTY_NOTICES.md` | 改写自其他项目的代码及其许可声明，由打包脚本拷入 `.app` |
 | `Tests/SuperCaptureTests/` | 跨屏缩放合成、马赛克像素消除与八锚点几何单元测试 |
 | `Tests/SuperClipboardTests/` | 剪贴板去重/LRU 淘汰、敏感项过滤、延迟 OCR 防篡改、50 MB 磁盘预算与设置持久化单元测试 |
 | `scripts/package-mac.sh` | Release 编译、`dist/SuperTools.app` 组装、ad-hoc `codesign` 签名、`--zip` 归档与 `--install` 本地安装脚本 |
@@ -60,6 +62,15 @@
    - 更新器仅在独立模式运行，`--hosted` 下不启动、不检查、不下载。
    - 更新来源只认 `Kayphoon/SuperTools` 的 GitHub Releases 最新版；安装包必须依次通过 Release `.sha256` 核对、Bundle ID 与版本核对、`codesign --verify --deep --strict`，且当前应用为非 ad-hoc 签名时新版的第一条 `Authority=` 必须与当前应用一致，任一不过即丢弃暂存。
    - **安装全自动**（用户 2026-11-26 决定，取代原先的手动确认）：已校验的更新暂存到 `~/Library/Caches/com.supertools.app/updates/` 后自动替换应用包，不再等用户确认；唯一例外是截图/长截图会话进行中时，安装延后到会话结束（`Updater.installGate`，每 30 秒重试）。替换由辅助脚本在主进程退出后完成，失败回滚旧包。
+
+7. **隐藏保护覆盖提示（改动系统设置，默认关闭）**：
+   - 仅独立模式、macOS 27.3+ 且私有函数存在时可用。开关关闭且没有待恢复的备份时，**不得**启动 `log stream`、监听器或定时器，**不得**读取 `~/Library/Group Containers/group.com.apple.controlcenter`（读取即触发系统授权弹窗）。
+   - 系统版本用 `SystemVersion.real()` 判断：CI 用旧 SDK 构建，`ProcessInfo` 在 macOS 26 及以后只会报 `16.x`。
+   - 私有函数 `_AXAPIUsageSetLiveActivityHiddenForClient` 只在 `--live-activity-helper` 子进程里调用，主进程只检查它是否存在。
+   - 改动任何一项之前必须先把原值写入 `~/Library/Application Support/com.supertools.app/protection-override-backup.plist`（目录 `0700`、文件 `0600`）；已记录的原值**不得**被覆盖，备份读写失败时**不得**改动系统设置。全部恢复并核对后才删除备份。
+   - 只改自己的条目：`APIUsageLiveActivityHiddenClients` 只增删相关 App，`trackedApplications` 只改 `com.apple.accessibility.AXVisualSupportAgent` 的 `isAllowed`；读不到或格式不认识时**不得**写回。
+   - 默认只隐藏信任列表里的 App，陌生 App 的胶囊照常出现；「没信任的 App 也隐藏」必须由用户自己打开。
+   - 退出时停掉 `log` 子进程，并让图标条目停在「不允许」；退出**不**恢复原设置（自动更新会重启应用），只有关闭开关才恢复。启动时若开关已关而备份仍在，继续恢复。
 
 ## 验证
 

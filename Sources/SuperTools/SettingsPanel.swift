@@ -13,13 +13,14 @@ import SuperClipboard
 @MainActor
 final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     private enum Section: Int, CaseIterable {
-        case general, shortcuts, clipboard, permissions, about
+        case general, shortcuts, clipboard, protection, permissions, about
 
         var title: String {
             switch self {
             case .general: return "通用"
             case .shortcuts: return "快捷键"
             case .clipboard: return "剪贴板"
+            case .protection: return "保护覆盖"
             case .permissions: return "权限"
             case .about: return "关于"
             }
@@ -30,6 +31,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             case .general: return "gearshape"
             case .shortcuts: return "keyboard"
             case .clipboard: return "doc.on.clipboard"
+            case .protection: return "eye.slash"
             case .permissions: return "lock.shield"
             case .about: return "info.circle"
             }
@@ -40,6 +42,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             case .general: return "菜单栏图标、历史粘贴与自动更新。"
             case .shortcuts: return "全局快捷键，以及截图后和历史里共用的确认键，都可以重新录制。"
             case .clipboard: return "图片原图缓存与历史上限设置。"
+            case .protection: return "macOS 27.3 起，App 使用「系统与 App 保护覆盖」时菜单栏里的提示。"
             case .permissions: return "屏幕录制、辅助功能与开机自启动。"
             case .about: return ""
             }
@@ -384,6 +387,15 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private let autoCheckSwitch = NSSwitch()
     private let autoDownloadSwitch = NSSwitch()
     private let persistenceSwitch = NSSwitch()
+    private let protectionSwitch = NSSwitch()
+    private let protectionFootnote = NSTextField(wrappingLabelWithString: "")
+    private let protectionAllSwitch = NSSwitch()
+    private let protectionStatus = NSTextField(labelWithString: "")
+    private let protectionDetail = NSTextField(wrappingLabelWithString: "")
+    private let protectionButton = NSButton(title: "授权…", target: nil, action: nil)
+    private let protectionApps = OverrideAppListView(height: 84)
+    private var protectionAppsCard: NSView?
+    private var isPreparingProtection = false
     private let limitModeControl = ModeSegmentedControl()
     private let limitRowTitleLabel = NSTextField(labelWithString: "")
     private let limitRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
@@ -417,6 +429,15 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     var isRecordingShortcut: Bool { recordingTarget != nil }
     /// Wired by the app delegate to the clipboard store, for the storage row.
     var storageProvider: (() -> ClipboardStore.StorageUsage?)?
+    /// Kept up to date by the app delegate.
+    var protectionState = ProtectionOverrideState(availability: .unsupportedSystem) {
+        didSet { refreshProtection() }
+    }
+    /// Asks for the access the feature needs before it is turned on.
+    var onPrepareProtection: (() async -> ProtectionOverrideController.Preparation)?
+    var onRetryProtection: (() -> Void)?
+    /// Hosted mode never changes macOS's settings, so it has no page for them.
+    private var sections: [Section] { Section.allCases.filter { !isHosted || $0 != .protection } }
 
     init(settings: NativeSettings = NativeSettings(), isHosted: Bool = false) {
         self.settings = settings
@@ -464,7 +485,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             contentContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
 
-        for section in Section.allCases {
+        for section in sections {
             let page = buildPage(for: section)
             page.isHidden = section != currentSection
             page.wantsLayer = true
@@ -523,7 +544,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         header.spacing = 9
 
         var rows: [NSView] = []
-        for section in Section.allCases {
+        for section in sections {
             let row = SidebarRowView(section: section)
             row.onSelect = { [weak self] selected in self?.selectSection(selected) }
             sectionRows[section] = row
@@ -570,6 +591,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         case .general: views.append(buildGeneralCard())
         case .shortcuts: views.append(contentsOf: buildShortcutCards())
         case .clipboard: views.append(buildClipboardCard())
+        case .protection: views.append(contentsOf: buildProtectionCards())
         case .permissions: views.append(buildPermissionsCard())
         case .about: views.append(buildAboutCard())
         }
@@ -905,6 +927,55 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         ])
     }
 
+    private func buildProtectionCards() -> [NSView] {
+        protectionSwitch.target = self
+        protectionSwitch.action = #selector(toggleProtection)
+        protectionSwitch.setAccessibilityIdentifier("protection.switch")
+        protectionAllSwitch.target = self
+        protectionAllSwitch.action = #selector(toggleProtectionForAllApps)
+        protectionAllSwitch.setAccessibilityIdentifier("protection.all.switch")
+        protectionButton.setAccessibilityIdentifier("protection.action")
+        protectionApps.onToggle = { [weak self] id, isTrusted in self?.setTrusted(isTrusted, id: id) }
+
+        let controls = NSStackView(views: [
+            keycap(protectionStatus),
+            recordButton(protectionButton, action: #selector(repairProtection))
+        ])
+        controls.orientation = .horizontal
+        controls.spacing = 8
+        controls.alignment = .centerY
+        controls.detachesHiddenViews = true
+
+        let main = card(rows: [
+            row(titleLabel: NSTextField(labelWithString: "隐藏保护覆盖提示"),
+                footnoteLabel: protectionFootnote, control: protectionSwitch),
+            row(label: "没信任的 App 也隐藏",
+                footnote: "打开后，陌生 App 拿到这项权限时你看不到提示。",
+                control: protectionAllSwitch),
+            row(titleLabel: NSTextField(labelWithString: "状态"), footnoteLabel: protectionDetail, control: controls)
+        ])
+
+        let title = NSTextField(labelWithString: "信任的 App（勾选后不再显示胶囊）")
+        title.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        let list = NSView()
+        for view in [title, protectionApps] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            list.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            title.topAnchor.constraint(equalTo: list.topAnchor, constant: 7),
+            title.leadingAnchor.constraint(equalTo: list.leadingAnchor),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: list.trailingAnchor),
+            protectionApps.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 8),
+            protectionApps.leadingAnchor.constraint(equalTo: list.leadingAnchor),
+            protectionApps.trailingAnchor.constraint(equalTo: list.trailingAnchor),
+            protectionApps.bottomAnchor.constraint(equalTo: list.bottomAnchor, constant: -7)
+        ])
+        let apps = card(rows: [list])
+        protectionAppsCard = apps
+        return [main, apps]
+    }
+
     private func buildAboutCard() -> NSView {
         let icon = NSImageView(image: NSApp.applicationIconImage ?? NSImage())
         icon.imageScaling = .scaleProportionallyUpOrDown
@@ -1043,6 +1114,60 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         limitModeControl.select(settings.clipboardLimitMode, notify: false)
         refreshLimitRow()
         refreshStorage()
+        refreshProtection()
+    }
+
+    private func refreshProtection() {
+        let isOn = settings.hideProtectionOverride
+        protectionSwitch.state = isOn || isPreparingProtection ? .on : .off
+        // Off must stay reachable even if a macOS update took the function away.
+        protectionSwitch.isEnabled = !isPreparingProtection && (isOn || protectionState.canToggle)
+        setFootnote(protectionFootnote, text: Self.protectionFootnote(protectionState.availability))
+        protectionAllSwitch.state = settings.hideProtectionOverrideForAllApps ? .on : .off
+        protectionAllSwitch.isEnabled = isOn
+        let status = Self.protectionStatus(protectionState, isOn: isOn,
+                                           hidesAllApps: settings.hideProtectionOverrideForAllApps)
+        protectionStatus.stringValue = status.title
+        protectionStatus.textColor = protectionState.phase == .active ? .labelColor : .secondaryLabelColor
+        setFootnote(protectionDetail, text: status.detail)
+        protectionButton.title = protectionState.phase == .restoreFailed ? "重试" : "授权…"
+        protectionButton.isHidden = protectionState.phase != .needsAccess && protectionState.phase != .restoreFailed
+        protectionButton.isEnabled = !isPreparingProtection
+        styleRecordButton(protectionButton, active: false)
+        protectionAppsCard?.isHidden = !isOn || settings.hideProtectionOverrideForAllApps
+        let trusted = Set(settings.trustedOverrideApps ?? [])
+        protectionApps.show(protectionState.apps.map {
+            .init(id: $0.id, name: $0.name, isTrusted: trusted.contains($0.id))
+        })
+    }
+
+    static func protectionFootnote(_ availability: OverrideAvailability) -> String {
+        switch availability {
+        case .available: return "隐藏蓝色胶囊和随后出现的小图标，关掉即恢复原设置。"
+        case .unsupportedSystem: return "需要 macOS 27.3 或更新的系统。"
+        case .functionMissing: return "这个版本的 macOS 没有所需的接口，暂时用不了。"
+        }
+    }
+
+    static func protectionStatus(_ state: ProtectionOverrideState, isOn: Bool,
+                                 hidesAllApps: Bool) -> (title: String, detail: String) {
+        switch state.phase {
+        case .off where isOn: return ("未运行", "这个系统上用不了，关掉开关会恢复原来的设置。")
+        case .off: return ("未开启", "没有改动任何系统设置。")
+        case .working: return ("处理中", "正在写入设置。")
+        case .active:
+            let capsule = hidesAllApps ? "所有 App 的胶囊已隐藏" : "信任的 App 胶囊已隐藏"
+            switch state.isIconGone {
+            case true?: return ("已开启", "\(capsule)，小图标也不在了。")
+            case false?: return ("处理中", "\(capsule)，小图标还在，会接着处理。")
+            case nil: return ("已开启", "\(capsule)，小图标没法确认是否消失。")
+            }
+        case .needsAccess: return ("缺授权", "macOS 没让 SuperTools 改这两处设置，请重新授权。")
+        case .unknownFormat: return ("已停下", "系统设置的格式变了，为安全起见不再改动。")
+        case .backupUnusable: return ("已停下", "原设置的备份读写失败，为安全起见不再改动。")
+        case .restoring: return ("恢复中", "正在恢复原来的设置。")
+        case .restoreFailed: return ("没恢复完", "备份还在。点「重试」，重新授权后会接着恢复。")
+        }
     }
 
     func refreshPermissions() {
@@ -1202,6 +1327,82 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         var updated = settings
         updated.imagePersistenceEnabled = (persistenceSwitch.state == .on)
         applyUpdatedSettings(updated, message: "")
+    }
+
+    @objc private func toggleProtection() {
+        stopRecording()
+        guard protectionSwitch.state == .on else {
+            var updated = settings
+            updated.hideProtectionOverride = false
+            applyUpdatedSettings(updated, message: "已关闭，正在恢复原来的设置")
+            return
+        }
+        prepareProtection { [weak self] suggested in
+            guard let self else { return }
+            var updated = self.settings
+            updated.hideProtectionOverride = true
+            let isFirstTime = updated.trustedOverrideApps == nil
+            updated.trustedOverrideApps = updated.trustedOverrideApps ?? suggested
+            self.applyUpdatedSettings(updated, message: isFirstTime && !suggested.isEmpty
+                                      ? "正在使用这项权限的 \(suggested.count) 个 App 已先列为信任，可取消勾选"
+                                      : "已开启")
+        }
+    }
+
+    @objc private func repairProtection() {
+        stopRecording()
+        prepareProtection { [weak self] _ in self?.onRetryProtection?() }
+    }
+
+    /// Runs `body` once SuperTools has access to both locations. Until then
+    /// nothing has been changed, and cancelling leaves it that way.
+    private func prepareProtection(then body: @escaping (_ suggested: [String]) -> Void) {
+        guard !isPreparingProtection, let onPrepareProtection else {
+            refreshUI()
+            return
+        }
+        isPreparingProtection = true
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.stringValue = "macOS 询问时请点「允许」"
+        refreshUI()
+        Task { @MainActor [weak self] in
+            let result = await onPrepareProtection()
+            guard let self else { return }
+            self.isPreparingProtection = false
+            self.statusLabel.stringValue = ""
+            self.refreshUI()
+            switch result {
+            case .ready(let suggested):
+                body(suggested)
+            case .cancelled:
+                self.statusLabel.stringValue = "没有授权，什么都没改"
+            case .failed(let failure):
+                self.statusLabel.textColor = .systemRed
+                self.statusLabel.stringValue = failure == .noAccess
+                    ? "macOS 没有放行，什么都没改。请再试一次。"
+                    : "读不懂这个版本的系统设置，什么都没改。"
+            }
+        }
+    }
+
+    @objc private func toggleProtectionForAllApps() {
+        stopRecording()
+        var updated = settings
+        updated.hideProtectionOverrideForAllApps = (protectionAllSwitch.state == .on)
+        applyUpdatedSettings(updated, message: "")
+    }
+
+    private func setTrusted(_ isTrusted: Bool, id: String) {
+        stopRecording()
+        var updated = settings
+        var trusted = Set(updated.trustedOverrideApps ?? [])
+        if isTrusted { trusted.insert(id) } else { trusted.remove(id) }
+        updated.trustedOverrideApps = trusted.sorted()
+        applyUpdatedSettings(updated, message: "")
+    }
+
+    func selectProtectionSection() {
+        selectSection(.protection)
     }
 
     func selectGeneralSection() {
