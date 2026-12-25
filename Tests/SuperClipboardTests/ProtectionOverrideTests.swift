@@ -197,7 +197,8 @@ struct OverrideSettingsEditorTests {
             let preferences = FakePreferences(hidden: ["other"])
             preferences.savesRequests = false
             let editor = OverrideSettingsEditor(preferences: preferences, store: store)
-            #expect(try editor.setLiveActivity(hidden: true, clients: ["a"]) == ["other", "a"])
+            let saved = try editor.setLiveActivity(hidden: true, clients: ["a"])
+            #expect(saved == ["other", "a"])
             #expect(preferences.requests == 1)
         }
     }
@@ -211,7 +212,8 @@ struct OverrideSettingsEditorTests {
             #expect(throws: OverrideSettingsEditor.Failure.noAccess) {
                 try editor.setLiveActivity(hidden: true, clients: ["a"])
             }
-            #expect(try store.load().liveActivityHidden.isEmpty)
+            let owed = try store.load()
+            #expect(owed.isEmpty)
             #expect(preferences.hidden == ["other"])
         }
     }
@@ -362,7 +364,9 @@ struct ProtectionOverridePolicyTests {
         }
         // An app built with an older SDK is told 16.0 on macOS 26 and later.
         let real = try #require(SystemVersion.real(reported: version(16, 0), ask: { "27.3.1\n" }))
-        #expect([real.majorVersion, real.minorVersion, real.patchVersion] == [27, 3, 1])
+        #expect(real.majorVersion == 27)
+        #expect(real.minorVersion == 3)
+        #expect(real.patchVersion == 1)
         #expect(SystemVersion.real(reported: version(15, 7), ask: { Issue.record("不该启动 sw_vers"); return nil })?.majorVersion == 15)
         #expect(resolve(real) == .available)
         #expect(resolve(real, false) == .functionMissing)

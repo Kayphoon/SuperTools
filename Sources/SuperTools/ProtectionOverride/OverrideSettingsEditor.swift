@@ -8,7 +8,7 @@ import SuperCapture
 /// changed. Callable from any thread but the main one; locks keep
 /// read-modify-write steps whole. The icon has a lock of its own, because hiding
 /// a new icon cannot wait for the slower capsule changes.
-final class OverrideSettingsEditor {
+final class OverrideSettingsEditor: @unchecked Sendable {
     enum Failure: Error, Equatable {
         /// SuperTools may not read or write the file.
         case noAccess

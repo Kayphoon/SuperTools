@@ -62,7 +62,7 @@ enum FallbackIconProbe {
 
 /// Keeps the fallback icon out of the menu bar: carries out what
 /// `OverrideIconTracker` decides, on one queue.
-final class FallbackIconKeeper {
+final class FallbackIconKeeper: @unchecked Sendable {
     private let editor: OverrideSettingsEditor
     private let look: () -> OverrideIconTracker.Presence
     private let onPresence: (OverrideIconTracker.Presence) -> Void

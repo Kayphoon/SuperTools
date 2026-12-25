@@ -64,7 +64,7 @@ enum OverrideLogEvent: Equatable {
 
 /// Runs `/usr/bin/log stream` while the feature is on. Nothing is stored; lines
 /// that do not concern the indicators are filtered out by the system.
-final class OverrideLogStream {
+final class OverrideLogStream: @unchecked Sendable {
     /// Called on the reader's own queue, in log order.
     private let onEvent: (OverrideLogEvent) -> Void
     /// Called when the stream ended and lines may be missed from now on.
