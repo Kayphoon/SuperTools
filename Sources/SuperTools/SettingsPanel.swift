@@ -38,7 +38,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         var subtitle: String {
             switch self {
             case .general: return "菜单栏图标、历史粘贴与自动更新。"
-            case .shortcuts: return "全局快捷键与截图后的确认键，都可以重新录制。"
+            case .shortcuts: return "全局快捷键，以及截图后和历史里共用的确认键，都可以重新录制。"
             case .clipboard: return "图片原图缓存与历史上限设置。"
             case .permissions: return "屏幕录制、辅助功能与开机自启动。"
             case .about: return ""
@@ -761,7 +761,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
                 footnote: "关掉后快捷键照常可用；再次打开 SuperTools 即可恢复图标并打开设置。",
                 control: menuBarSwitch),
             row(label: "选中历史后直接粘贴",
-                footnote: "把选中的历史条目粘贴回原窗口，需要辅助功能权限。",
+                footnote: "把选中的历史条目粘贴回原窗口，需要辅助功能权限；关闭后只复制。",
                 control: pasteSwitch),
             row(label: "自动检查更新",
                 footnote: "启动时与每天一次，向 GitHub 查询是否有新版本发布。",
@@ -780,9 +780,9 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
                    button: recordHistoryButton, action: #selector(recordHistoryShortcut))
         ])
         let actions = card(rows: [
-            keyRow(label: "截图后 · 复制图片", footnote: "默认 ↵，在选区内按一下即可（双击选区效果相同）。",
+            keyRow(label: "截图后 · 复制图片", footnote: "默认空格，双击选区效果相同；在剪贴板历史里按它选用原内容。",
                    value: imageKeyValueLabel, button: recordImageKeyButton, action: #selector(recordImageKey)),
-            keyRow(label: "截图后 · 识别文字", footnote: "默认空格，只识别并复制文字（⇧↵ / ⌘C 同样可用）。",
+            keyRow(label: "截图后 · 识别文字", footnote: "默认 ↵，⇧↵ / ⌘C 同样可用；在剪贴板历史里按它（或 ⇧↵）只取文字。",
                    value: textKeyValueLabel, button: recordTextKeyButton, action: #selector(recordTextKey))
         ])
         let restore = NSButton(title: "恢复默认按键", target: self, action: #selector(restoreDefaults))

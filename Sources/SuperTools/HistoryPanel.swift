@@ -41,7 +41,33 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     enum CopyDecision: Equatable {
         case copyOriginal(ClipboardEntry.Kind)
         case copyOCRText(String, degradedFromUncachedImage: Bool)
+        /// The original is on disk but was never indexed (an image copied from
+        /// another app, or a pass that was interrupted): recognise it now.
+        case recognizeText
         case unavailable(String)
+    }
+
+    enum KeyCommand: Equatable {
+        case copyPrimary
+        case copyText
+        case quickPick(Int)
+        case delete
+        /// Auto-repeat of a one-shot command: consumed without acting again.
+        case ignoreRepeat
+    }
+
+    /// What decides whether a key press is a command or ordinary typing.
+    struct KeyContext {
+        var imageKey: ActionKey = .imageDefault
+        var textKey: ActionKey = .textDefault
+        var query = ""
+        /// An input method is composing; every key belongs to it.
+        var hasMarkedText = false
+        var isEditingSearch = true
+        /// The user moved the selection since last editing the search text.
+        var hasNavigated = false
+        /// A button holds keyboard focus (Full Keyboard Access).
+        var isControlFocused = false
     }
 
     private static let quickKeyCodes: [UInt16] = [
@@ -78,8 +104,24 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     /// permission handling so this panel stays free of Accessibility concerns.
     var onAutoPaste: ((NSRunningApplication?) -> Void)?
     var pasteOnSelect = false {
-        didSet { preview.pasteOnSelect = pasteOnSelect }
+        didSet { updatePreview() }
     }
+    /// The capture confirm keys, shared so both places behave the same.
+    var imageKey = ActionKey.imageDefault {
+        didSet { updatePreview() }
+    }
+    var textKey = ActionKey.textDefault {
+        didSet { updatePreview() }
+    }
+    /// Recognises an entry whose original is cached but has no indexed text.
+    /// The host owns the OCR service; the panel copies the text once it arrives.
+    var onRecognizeText: ((ClipboardEntry, @escaping @MainActor (Result<String, Error>) -> Void) -> Void)?
+    private var recognizingID: String?
+    private var hasNavigated = false {
+        didSet { if hasNavigated != oldValue { updatePreview() } }
+    }
+    /// The panel stays key while it fades out; a second press must not act again.
+    private var isDismissing = false
     var onError: ((Error) -> Void)?
     var onCopied: ((ClipboardEntry.Kind) -> Void)?
     /// Optional gentle status callback (e.g. when uncached image degrades to OCR text).
@@ -109,10 +151,8 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         super.init(window: panel)
 
         panel.delegate = self
-        panel.onQuickPick = { [weak self] index in self?.copy(at: index, preferTextOnly: false) }
         panel.onCancel = { [weak self] in self?.dismiss() }
-        panel.onCopyTextOnly = { [weak self] in self?.copySelectedTextOnly() }
-        panel.onDeleteSelected = { [weak self] force in self?.handleDeleteShortcut(force: force) ?? false }
+        panel.onKeyDown = { [weak self] event in self?.handleKeyDown(event) ?? false }
 
         preview.onCopyPrimary = { [weak self] in self?.copySelected() }
         preview.onCopyTextOnly = { [weak self] in self?.copySelectedTextOnly() }
@@ -195,6 +235,7 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         table.delegate = self
         table.dataSource = self
         table.target = self
+        table.action = #selector(rowClicked)
         table.doubleAction = #selector(copySelected)
         scroll.documentView = table
         listPane.addSubview(scroll)
@@ -262,6 +303,9 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
 
     func present() {
         dismissGeneration += 1
+        isDismissing = false
+        recognizingID = nil
+        hasNavigated = false
         search.stringValue = ""
         setFilter(.all)
         if !rows.isEmpty { select(0) }
@@ -343,6 +387,7 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
                 if let ocr, hasOCR {
                     return .copyOCRText(ocr, degradedFromUncachedImage: false)
                 }
+                if entry.imageURL != nil { return .recognizeText }
                 return .unavailable("这条图片没有可复制的识别文字")
             }
             if entry.imageURL != nil {
@@ -357,7 +402,86 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
 
     // MARK: - Keyboard
 
+    /// Resolves a key press in the panel, or `nil` to let it type, edit the
+    /// search text or reach the input method.
+    static func keyCommand(for event: NSEvent, context: KeyContext) -> KeyCommand? {
+        guard !context.hasMarkedText else { return nil }
+        if let index = quickPickIndex(for: event) { return .quickPick(index) }
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let code = Int(event.keyCode)
+        switch code {
+        case kVK_Delete, kVK_ForwardDelete:
+            // Deleting is permanent, so it always takes Command and one press per
+            // entry. Plain Backspace only ever edits the search text.
+            guard modifiers == .command else { return nil }
+            return event.isARepeat ? .ignoreRepeat : .delete
+        case kVK_Escape, kVK_UpArrow, kVK_DownArrow, kVK_LeftArrow, kVK_RightArrow:
+            return nil
+        case kVK_Space where modifiers.isEmpty && context.isControlFocused:
+            return nil
+        default:
+            break
+        }
+
+        let isShiftReturn = (code == kVK_Return || code == kVK_ANSI_KeypadEnter) && modifiers == .shift
+        let command: KeyCommand
+        if context.textKey.matches(event) || isShiftReturn {
+            command = .copyText
+        } else if context.imageKey.matches(event) {
+            command = .copyPrimary
+        } else {
+            return nil
+        }
+        if typesText(event), !confirmsWhileTyping(isSpace: code == kVK_Space, context: context) { return nil }
+        return event.isARepeat ? .ignoreRepeat : command
+    }
+
+    /// A confirm key that also types a character yields to the search field while
+    /// the user is typing. Space confirms on an empty field, where a leading space
+    /// means nothing; any other character must still be able to start a search.
+    static func confirmsWhileTyping(isSpace: Bool, context: KeyContext) -> Bool {
+        !context.isEditingSearch || context.hasNavigated || (isSpace && context.query.isEmpty)
+    }
+
+    private static func typesText(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.isDisjoint(with: [.command, .option, .control]),
+              let scalar = event.characters?.unicodeScalars.first?.value else { return false }
+        // Below 0x20 are Return, Enter and Tab; 0xF700–0xF8FF are AppKit's function keys.
+        return scalar >= 0x20 && scalar != 0x7F && !(0xF700...0xF8FF).contains(scalar)
+    }
+
+    private var keyContext: KeyContext {
+        let responder = window?.firstResponder
+        let editor = search.currentEditor()
+        let isEditingSearch = editor != nil && responder === editor
+        return KeyContext(
+            imageKey: imageKey,
+            textKey: textKey,
+            query: search.stringValue,
+            hasMarkedText: (responder as? NSTextView)?.hasMarkedText() ?? false,
+            isEditingSearch: isEditingSearch,
+            hasNavigated: hasNavigated,
+            isControlFocused: !isEditingSearch && responder is NSControl
+        )
+    }
+
+    func handleKeyDown(_ event: NSEvent) -> Bool {
+        guard let command = Self.keyCommand(for: event, context: keyContext) else { return false }
+        guard !isDismissing else { return true }
+        switch command {
+        case .copyPrimary: copySelected()
+        case .copyText: copySelectedTextOnly()
+        case .quickPick(let index): copy(at: index, preferTextOnly: false)
+        case .delete:
+            guard !rows.isEmpty else { return false }
+            deleteSelected()
+        case .ignoreRepeat: break
+        }
+        return true
+    }
+
     func controlTextDidChange(_ obj: Notification) {
+        hasNavigated = false
         reload()
         if !rows.isEmpty { select(0) }
     }
@@ -369,18 +493,13 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         case #selector(NSResponder.moveUp(_:)):
             move(by: -1); return true
         case #selector(NSResponder.insertNewline(_:)):
-            let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
-            copy(at: table.selectedRow, preferTextOnly: shift)
+            // Only reached when Return is not one of the confirm keys.
+            if !isDismissing { copySelected() }
             return true
-        case #selector(NSResponder.deleteBackward(_:)):
-            if search.stringValue.isEmpty, !rows.isEmpty {
-                deleteSelected()
-                return true
-            }
-            return false
         case #selector(NSResponder.cancelOperation(_:)):
             if !search.stringValue.isEmpty {
                 search.stringValue = ""
+                hasNavigated = false
                 reload()
             } else if activeFilter != .all {
                 setFilter(.all)
@@ -393,20 +512,13 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         }
     }
 
-    private func handleDeleteShortcut(force: Bool) -> Bool {
-        guard !rows.isEmpty else { return false }
-        if !force {
-            let isEditingSearch = window?.firstResponder == search.currentEditor()
-            if isEditingSearch && !search.stringValue.isEmpty {
-                return false
-            }
-        }
-        deleteSelected()
-        return true
+    @objc private func rowClicked() {
+        if table.clickedRow >= 0 { hasNavigated = true }
     }
 
     private func move(by delta: Int) {
         guard !rows.isEmpty else { return }
+        hasNavigated = true
         let current = table.selectedRow
         let next = current < 0 ? 0 : min(max(current + delta, 0), rows.count - 1)
         select(next)
@@ -448,11 +560,24 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
 
     private func updatePreview() {
         let entry = rows.indices.contains(table.selectedRow) ? rows[table.selectedRow] : nil
-        preview.pasteOnSelect = pasteOnSelect
+        let context = KeyContext(imageKey: imageKey, textKey: textKey,
+                                 query: search.stringValue, hasNavigated: hasNavigated)
+        func hint(_ key: ActionKey) -> HistoryKeyHint {
+            let isSpace = key.keyCode == kVK_Space
+            // Return and modified keys never type, so only plain Space can be held back
+            // often enough to be worth a hint.
+            let yields = isSpace && key.modifiers == 0 && !Self.confirmsWhileTyping(isSpace: true, context: context)
+            return HistoryKeyHint(label: key.displayString, needsNavigation: yields)
+        }
+        preview.actions = HistoryActionHints(pasteOnSelect: pasteOnSelect, primary: hint(imageKey), text: hint(textKey))
         preview.show(entry, query: currentQuery)
     }
 
     // MARK: - Actions
+
+    var selectedEntryID: String? {
+        rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].id : nil
+    }
 
     @objc private func copySelected() {
         copy(at: table.selectedRow, preferTextOnly: false)
@@ -499,8 +624,38 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
             let message = degraded ? "未保存原图，已自动复制识别文字" : "已复制识别文字"
             finishCopy(kind: .text, degradedNotice: message)
 
+        case .recognizeText:
+            recognizeThenCopy(entry)
+
         case .unavailable(let reason):
             preview.showInlineFeedback(reason, isWarning: true)
+        }
+    }
+
+    private func recognizeThenCopy(_ entry: ClipboardEntry) {
+        guard let onRecognizeText else {
+            preview.showInlineFeedback("这条图片没有可复制的识别文字", isWarning: true)
+            return
+        }
+        guard recognizingID != entry.id else { return }
+        recognizingID = entry.id
+        preview.showInlineFeedback("正在识别文字…", isWarning: false, autoHide: false)
+        onRecognizeText(entry) { [weak self] result in
+            guard let self, self.recognizingID == entry.id else { return }
+            self.recognizingID = nil
+            // The user moved on to another entry: do not paste behind their back.
+            guard self.selectedEntryID == entry.id else { return }
+            switch result {
+            case .success(let text):
+                do { try self.monitor.copyText(text) } catch {
+                    self.onError?(error)
+                    return
+                }
+                self.finishCopy(kind: .text, degradedNotice: "已复制识别文字")
+            case .failure(let error):
+                let message = (error as? OCRFailure) == .empty ? "这条图片里没有识别到文字" : error.localizedDescription
+                self.preview.showInlineFeedback(message, isWarning: true)
+            }
         }
     }
 
@@ -542,7 +697,9 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     private func dismiss(restoreFocus: Bool = true) {
         let target = previousApp
         previousApp = nil
+        recognizingID = nil
         guard let panel = window, panel.isVisible else { return }
+        isDismissing = true
         dismissGeneration += 1
         let generation = dismissGeneration
 
@@ -678,34 +835,23 @@ private final class PaperSurfaceView: NSView {
     }
 }
 
-/// Key-capable floating panel that routes ⌘1–⌘9, ⇧↩, ⌫ / ⌘⌫, and Escape to the history list.
+/// Key-capable floating panel that offers every key press to the history list
+/// before the search field's editor and the input method see it.
 private final class HistoryWindow: NSPanel {
-    var onQuickPick: ((Int) -> Void)?
     var onCancel: (() -> Void)?
-    var onCopyTextOnly: (() -> Void)?
-    var onDeleteSelected: ((Bool) -> Bool)?
+    var onKeyDown: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.type == .keyDown else { return super.performKeyEquivalent(with: event) }
-        if let index = HistoryPanel.quickPickIndex(for: event) {
-            onQuickPick?(index)
-            return true
-        }
-        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        let code = Int(event.keyCode)
-        if (code == kVK_Return || code == kVK_ANSI_KeypadEnter) && modifiers == .shift {
-            onCopyTextOnly?()
-            return true
-        }
-        if (code == kVK_Delete || code == kVK_ForwardDelete) && modifiers == .command {
-            if onDeleteSelected?(true) == true { return true }
-        }
-        if (code == kVK_Delete || code == kVK_ForwardDelete) && modifiers.isEmpty {
-            if onDeleteSelected?(false) == true { return true }
-        }
+        // Command chords arrive here first; everything else goes through sendEvent.
+        if event.type == .keyDown, onKeyDown?(event) == true { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, onKeyDown?(event) == true { return }
+        super.sendEvent(event)
     }
 
     override func cancelOperation(_ sender: Any?) { onCancel?() }
@@ -1139,14 +1285,46 @@ private final class HistoryCellView: NSTableCellView {
 
 // MARK: - Right-hand Preview Pane
 
+/// How a confirm key is named in the hints, and whether it currently types into
+/// the search field until the user picks a row with the arrow keys.
+struct HistoryKeyHint: Equatable {
+    var label: String
+    var needsNavigation = false
+
+    var text: String { needsNavigation ? "↑↓ 后\(label)" : label }
+}
+
+struct HistoryActionHints: Equatable {
+    var pasteOnSelect = false
+    var primary = HistoryKeyHint(label: ActionKey.imageDefault.displayString)
+    var text = HistoryKeyHint(label: ActionKey.textDefault.displayString)
+
+    private var verb: String { pasteOnSelect ? "粘贴" : "复制" }
+
+    /// Both keys do the same thing on a text entry, so name the ones usable now.
+    private var eitherKey: String {
+        let usable = [primary, text].filter { !$0.needsNavigation }
+        return (usable.isEmpty ? [primary, text] : usable).map(\.text).joined(separator: " / ")
+    }
+
+    var textEntryHint: String { "\(eitherKey) \(pasteOnSelect ? "复制并粘贴" : "复制")" }
+    var degradedHint: String { "\(eitherKey) \(verb)识别文字（未存原图）" }
+    var imageHint: String {
+        let actions = [(primary, "图片"), (text, "文字")]
+        // The key that works right now comes first.
+        let ordered = actions.filter { !$0.0.needsNavigation } + actions.filter { $0.0.needsNavigation }
+        return ordered.map { "\($0.0.text) \(verb)\($0.1)" }.joined(separator: " · ")
+    }
+}
+
 /// Right-hand pane: selectable text card or dual-mode image + OCR card on top,
 /// compact metadata below, and a warm paper action bar at the bottom.
 private final class HistoryPreviewView: NSView {
     var onCopyPrimary: (() -> Void)?
     var onCopyTextOnly: (() -> Void)?
     var onDelete: (() -> Void)?
-    var pasteOnSelect = false {
-        didSet { refreshFooterActions() }
+    var actions = HistoryActionHints() {
+        didSet { if actions != oldValue { refreshFooterActions() } }
     }
 
     // Text preview card
@@ -1314,7 +1492,6 @@ private final class HistoryPreviewView: NSView {
         ocrHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
         ocrCard.addSubview(ocrHeaderLabel)
 
-        copyOCRButton.toolTip = "复制识别文字（⇧↩）"
         copyOCRButton.target = self
         copyOCRButton.action = #selector(copyOCRClicked)
         ocrCard.addSubview(copyOCRButton)
@@ -1429,7 +1606,7 @@ private final class HistoryPreviewView: NSView {
         footerHint.translatesAutoresizingMaskIntoConstraints = false
         addSubview(footerHint)
 
-        deleteButton.toolTip = "删除此条记录（⌫ 或 ⌘⌫）"
+        deleteButton.toolTip = "删除此条记录（⌘⌫）"
         deleteButton.target = self
         deleteButton.action = #selector(deleteClicked)
         addSubview(deleteButton)
@@ -1485,7 +1662,7 @@ private final class HistoryPreviewView: NSView {
     @objc private func copyOCRClicked() { onCopyTextOnly?() }
     @objc private func deleteClicked() { onDelete?() }
 
-    func showInlineFeedback(_ message: String, isWarning: Bool) {
+    func showInlineFeedback(_ message: String, isWarning: Bool, autoHide: Bool = true) {
         feedbackHideWork?.cancel()
         effectiveAppearance.performAsCurrentDrawingAppearance {
             feedbackContainer.layer?.backgroundColor = (isWarning ? HistoryPalette.badgePrivacyBg : HistoryPalette.badgeSavedBg).cgColor
@@ -1494,6 +1671,7 @@ private final class HistoryPreviewView: NSView {
         }
         feedbackBanner.stringValue = message
         feedbackContainer.isHidden = false
+        guard autoHide else { return }
         let work = DispatchWorkItem { [weak self] in
             self?.feedbackContainer.isHidden = true
         }
@@ -1570,9 +1748,10 @@ private final class HistoryPreviewView: NSView {
                     paragraphStyle: paragraph
                 ))
             } else {
-                copyOCRButton.isEnabled = false
+                // With the original at hand the text can still be recognised on demand.
+                copyOCRButton.isEnabled = hasOriginal
                 ocrTextView.textStorage?.setAttributedString(NSAttributedString(
-                    string: "未识别到文字（或后台 Vision 识别尚未完成）",
+                    string: hasOriginal ? "还没有识别文字，取文字时会立即识别" : "未识别到文字（或后台 Vision 识别尚未完成）",
                     attributes: [
                         .font: HistoryPalette.mono(11, weight: .regular),
                         .foregroundColor: HistoryPalette.tertiaryInk,
@@ -1623,14 +1802,15 @@ private final class HistoryPreviewView: NSView {
 
     private func refreshFooterActions() {
         guard let entry = shownEntry else { return }
+        copyOCRButton.toolTip = "\(actions.pasteOnSelect ? "粘贴" : "复制")识别文字（\(actions.text.label) 或 ⇧↩）"
         if entry.kind == .image && entry.imageURL == nil {
             let hasOCR = !(entry.ocrText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             if hasOCR {
-                footerHint.stringValue = "↩ 复制识别文字（未存原图自动降级）"
+                footerHint.stringValue = actions.degradedHint
                 primaryButton.update(
                     title: "复制文字",
                     symbolName: "doc.on.doc",
-                    toolTip: "未保存原图，按 ↩ 自动复制识别文字"
+                    toolTip: "未保存原图，改用识别文字（\(actions.primary.label)）"
                 )
             } else {
                 footerHint.stringValue = "未保存原图 · 可在设置开启原图缓存"
@@ -1641,12 +1821,11 @@ private final class HistoryPreviewView: NSView {
                 )
             }
         } else {
-            let actionTitle = pasteOnSelect ? "粘贴" : "复制"
-            footerHint.stringValue = pasteOnSelect ? "↩ 复制并粘贴 · ⇧↩ 复制文字" : "↩ 复制到剪贴板 · ⇧↩ 复制文字"
+            footerHint.stringValue = entry.kind == .image ? actions.imageHint : actions.textEntryHint
             primaryButton.update(
-                title: actionTitle,
+                title: actions.pasteOnSelect ? "粘贴" : "复制",
                 symbolName: "doc.on.clipboard",
-                toolTip: pasteOnSelect ? "复制并粘贴回原窗口（↩）" : "复制到剪贴板（↩）"
+                toolTip: "\(actions.pasteOnSelect ? "复制并粘贴回原窗口" : "复制到剪贴板")（\(actions.primary.label)）"
             )
         }
     }

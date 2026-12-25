@@ -15,8 +15,8 @@ import SuperCapture
 /// Compact state never becomes key and never captures keyboard input. Hovering
 /// for ~140 ms (or clicking) drops down the preview; leaving for ~320 ms
 /// retracts it. While expanded, bare `Space` toggles a 1:1 Quick Look image
-/// preview and the user's configured `ocrActionKey` (falling back to `⇧↩` / `⌘C`
-/// when `ocrActionKey` is bare `Space`) triggers OCR in place.
+/// preview and the user's configured `ocrActionKey` (or `⇧↩` / `⌘C`, the only
+/// ways when `ocrActionKey` is bare `Space`) triggers OCR in place.
 @MainActor
 final class CopyNotice: NSObject, NSWindowDelegate {
     enum Tone: Equatable {
@@ -571,14 +571,12 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         }
 
         if hasOCR {
-            let bareSpace = ActionKey(keyCode: Int(kVK_Space), modifiers: 0)
-            if ocrActionKey != bareSpace {
-                if matches(actionKey: ocrActionKey, keyCode: code, flags: flags) {
-                    return .runOCR
-                }
-            } else {
-                // Default OCR key is bare Space, which Quick Look claims while expanded.
-                // Fall back cleanly to Shift+Return or Command+C (unless copying selected text).
+            // Bare Space never gets here with an image: Quick Look claims it above.
+            if matches(actionKey: ocrActionKey, keyCode: code, flags: flags) {
+                return .runOCR
+            }
+            if !hasCopyableText {
+                // The fixed alternatives, as in capture (unless copying selected text).
                 let isShiftReturn = (code == kVK_Return || code == kVK_ANSI_KeypadEnter) && flags == .shift
                 let isCommandC = code == kVK_ANSI_C && flags == .command && !hasTextSelection
                 if isShiftReturn || isCommandC {

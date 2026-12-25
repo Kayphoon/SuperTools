@@ -191,10 +191,15 @@ final class CanvasView: NSView {
         buildWarningStrip()
         buildSizeBadge()
         buildPreSelectionHint()
-        setAccessibilityLabel("截图选区。拖动框选，或单击选取整个窗口，箭头键微调，R 矩形，M 马赛克，⌘S 保存，回车复制图片，空格识别文字，Escape 取消。")
+        updateAccessibilityLabel(imageKey: .imageDefault, textKey: .textDefault)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    private func updateAccessibilityLabel(imageKey: ActionKey, textKey: ActionKey) {
+        func spoken(_ key: ActionKey) -> String { key.displayString.replacingOccurrences(of: "↩", with: "回车") }
+        setAccessibilityLabel("截图选区。拖动框选，或单击选取整个窗口，箭头键微调，R 矩形，M 马赛克，⌘S 保存，\(spoken(imageKey))复制图片，\(spoken(textKey))识别文字，Escape 取消。")
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -617,6 +622,7 @@ final class CanvasView: NSView {
         }
         ocrButton.toolTip = "识别并复制文字 (\(coordinator.textKey.displayString))"
         copyButton.toolTip = "复制选区图片 (\(coordinator.imageKey.displayString))"
+        updateAccessibilityLabel(imageKey: coordinator.imageKey, textKey: coordinator.textKey)
         applyStyleSelection(color: coordinator.colorIndex, width: coordinator.widthIndex)
 
         let selected = local(coordinator.selection)

@@ -58,6 +58,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var ocrTask: Task<Void, Never>?
     private var copyChain: Task<Result<String?, Error>, Never>?
     private var ocrSequence = 0
+    private var offeredPastePermission = false
     private var pendingInput = Data()
     private var discardingInput = false
     var settings = NativeSettings()
@@ -160,6 +161,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             history.onError = { [weak self] error in self?.show(error) }
             history.onCopied = { [weak self] kind in self?.announce(kind == .image ? "图片已复制" : "已复制") }
             history.pasteOnSelect = settings.pasteOnSelect
+            history.imageKey = settings.imageKey
+            history.textKey = settings.textKey
+            history.onRecognizeText = { [weak self] entry, completion in
+                self?.recognizeHistoryEntry(entry, completion: completion)
+            }
             history.onAutoPaste = { [weak self] target in self?.autoPaste(into: target) }
             self.history = history
             let settingsPanel = SettingsPanel(settings: settings, isHosted: isHosted)
@@ -345,6 +351,8 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         overlay?.imageKey = settings.imageKey
         overlay?.textKey = settings.textKey
         history?.pasteOnSelect = settings.pasteOnSelect
+        history?.imageKey = settings.imageKey
+        history?.textKey = settings.textKey
         refreshMenuKeyTap()
         try settingsStore?.save(settings)
         // Turning auto-paste on is the moment to ask: the user just expressed intent,
@@ -629,10 +637,43 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         overlay?.cancel()
         // Checked before the panel takes focus, so the prompt lands on a window that
         // is actually frontmost; the panel still opens either way.
-        if settings.pasteOnSelect, !PasteSynthesizer.isTrusted {
+        // Pasting is on by default, so ask once per launch instead of nagging anyone
+        // who prefers to press ⌘V themselves.
+        if settings.pasteOnSelect, !PasteSynthesizer.isTrusted, !offeredPastePermission {
+            offeredPastePermission = true
             PasteSynthesizer.requestPermission()
         }
         history?.present()
+    }
+
+    /// Text for a history image that was never indexed. The result is stored for
+    /// search even if the panel has closed in the meantime.
+    private func recognizeHistoryEntry(_ entry: ClipboardEntry,
+                                       completion: @escaping @MainActor (Result<String, Error>) -> Void) {
+        guard let store, let url = entry.imageURL,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            completion(.failure(ClipboardError.missingEntry))
+            return
+        }
+        cancelRecognition()
+        // A capture still being recognised was just superseded; drop its progress HUD.
+        notice.close()
+        let sequence = ocrSequence
+        ocrTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if sequence == ocrSequence { ocrTask = nil } }
+            do {
+                let text = try await ocr.recognize(image, purpose: .interactive)
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw OCRFailure.empty }
+                completion(.success(text))
+                do { try store.attachOCR(text, to: entry.id) }
+                catch { Diagnostics.log("ocr: index write failed") }
+                history?.reload()
+            } catch {
+                completion(.failure(error))
+            }
+        }
     }
 
     /// Shared by the history panel's auto-paste and any future caller.
@@ -642,8 +683,9 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             case .pasted:
                 Diagnostics.log("paster: done")
             case .permissionRequired:
-                announce("已复制。开启「辅助功能」权限后可自动粘贴，正在打开设置…")
-                PasteSynthesizer.openAccessibilitySettings()
+                // The panel already closed; hand focus back so ⌘V lands where they were.
+                target?.activate(options: [])
+                announce("已复制，请按 ⌘V 粘贴；开启「辅助功能」权限后可自动粘贴")
             case .failed:
                 show(PasteSynthesizerError.failed)
             }
