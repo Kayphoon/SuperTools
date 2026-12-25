@@ -7,17 +7,12 @@ import Foundation
 import SuperCapture
 import notify
 
-/// An app (or a bare executable) macOS lists as using Protection Override.
-struct OverrideClient: Equatable {
-    /// Bundle id, or the path of an executable without one.
-    let id: String
-    let name: String
-}
-
+/// Who uses Protection Override. A client is named by its bundle id, or by the
+/// path of an executable without one.
 enum OverrideClients {
-    /// Apps macOS currently lists in `DisplayInUseState`. `nil` when the value is
+    /// Clients macOS currently lists in `DisplayInUseState`. `nil` when the value is
     /// there but cannot be understood.
-    static func active(in state: Data?) -> [OverrideClient]? {
+    static func active(in state: Data?) -> [String]? {
         guard let state else { return [] }
         guard let root = (try? PropertyListSerialization.propertyList(from: state, format: nil)) as? [String: Any],
               let entries = root["clients"] as? [[String: Any]] else { return nil }
@@ -27,7 +22,7 @@ enum OverrideClients {
                   let key = client["identityKey"] as? String else { return nil }
             let id = normalized(key)
             guard !id.isEmpty, seen.insert(id).inserted else { return nil }
-            return OverrideClient(id: id, name: client["displayName"] as? String ?? id)
+            return id
         }
     }
 
@@ -43,12 +38,6 @@ enum OverrideClients {
             return String(identityKey.dropFirst(prefix.count))
         }
         return identityKey
-    }
-
-    static func displayName(for id: String) -> String {
-        if id.hasPrefix("/") { return URL(fileURLWithPath: id).lastPathComponent }
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return id }
-        return url.deletingPathExtension().lastPathComponent
     }
 
     /// Bundle ids of other apps with an active event tap that can change input.
@@ -116,6 +105,6 @@ final class OverrideClientObserver: NSObject {
     }
 
     private static func ids(_ state: Data?) -> Set<String>? {
-        OverrideClients.active(in: state).map { Set($0.map(\.id)) }
+        OverrideClients.active(in: state).map { Set($0) }
     }
 }

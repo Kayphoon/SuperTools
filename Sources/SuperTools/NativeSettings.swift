@@ -124,14 +124,9 @@ struct NativeSettings: Codable, Equatable {
     var autoCheckUpdates = true
     var autoDownloadUpdates = true
     /// Hide the capsule and the fallback icon macOS 27.3 shows while an app uses
-    /// System & App Protection Override. Changes macOS's own settings, so it is off
-    /// until the user asks for it, and ignored in hosted mode.
+    /// System & App Protection Override, for every app. Changes macOS's own settings,
+    /// so it is off until the user asks for it, and ignored in hosted mode.
     var hideProtectionOverride = false
-    /// Also hide them for apps that are not in `trustedOverrideApps`.
-    var hideProtectionOverrideForAllApps = false
-    /// Clients (bundle ids or executable paths) whose capsule is hidden.
-    /// `nil` until the feature is turned on for the first time.
-    var trustedOverrideApps: [String]?
 
     mutating func resolveMenuConflicts() {
         if captureShortcut.conflictsWithMenu {
@@ -157,7 +152,7 @@ struct NativeSettings: Codable, Equatable {
         case captureShortcut, historyShortcut, imagePersistenceEnabled,
              clipboardLimitMode, clipboardStorageLimitMB, clipboardHistoryLimit,
              imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates,
-             hideProtectionOverride, hideProtectionOverrideForAllApps, trustedOverrideApps
+             hideProtectionOverride
     }
 
     init() {}
@@ -175,9 +170,7 @@ struct NativeSettings: Codable, Equatable {
          hideMenuBarIcon: Bool = false,
          autoCheckUpdates: Bool = true,
          autoDownloadUpdates: Bool = true,
-         hideProtectionOverride: Bool = false,
-         hideProtectionOverrideForAllApps: Bool = false,
-         trustedOverrideApps: [String]? = nil) {
+         hideProtectionOverride: Bool = false) {
         self.captureShortcut = captureShortcut
         self.historyShortcut = historyShortcut
         self.imagePersistenceEnabled = imagePersistenceEnabled
@@ -192,8 +185,6 @@ struct NativeSettings: Codable, Equatable {
         self.autoCheckUpdates = autoCheckUpdates
         self.autoDownloadUpdates = autoDownloadUpdates
         self.hideProtectionOverride = hideProtectionOverride
-        self.hideProtectionOverrideForAllApps = hideProtectionOverrideForAllApps
-        self.trustedOverrideApps = trustedOverrideApps
     }
 
     init(from decoder: Decoder) throws {
@@ -226,8 +217,6 @@ struct NativeSettings: Codable, Equatable {
         autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         autoDownloadUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? true
         hideProtectionOverride = try container.decodeIfPresent(Bool.self, forKey: .hideProtectionOverride) ?? false
-        hideProtectionOverrideForAllApps = try container.decodeIfPresent(Bool.self, forKey: .hideProtectionOverrideForAllApps) ?? false
-        trustedOverrideApps = try container.decodeIfPresent([String].self, forKey: .trustedOverrideApps)
     }
 }
 

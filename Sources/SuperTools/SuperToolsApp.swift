@@ -255,7 +255,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             monitor.start()
             updater?.start(autoCheck: settings.autoCheckUpdates, autoDownload: settings.autoDownloadUpdates)
-            protection?.apply(.init(settings))
+            protection?.setEnabled(settings.hideProtectionOverride)
             if !isHosted {
                 DispatchQueue.main.async { [weak self] in
                     self?.runInitialPermissionsSetupIfNeeded()
@@ -368,7 +368,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         history?.textKey = settings.textKey
         refreshMenuKeyTap()
         try settingsStore?.save(settings)
-        protection?.apply(.init(settings))
+        protection?.setEnabled(settings.hideProtectionOverride)
         // Turning auto-paste on is the moment to ask: the user just expressed intent,
         // and the prompt is what puts the app into the Accessibility list at all.
         if enablingPaste, !PasteSynthesizer.isTrusted {

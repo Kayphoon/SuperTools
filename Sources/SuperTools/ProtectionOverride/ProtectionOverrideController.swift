@@ -17,17 +17,10 @@ struct ProtectionOverrideState: Equatable {
         case restoreFailed
     }
 
-    struct App: Equatable {
-        let id: String
-        let name: String
-        let isTrusted: Bool
-    }
-
     var availability: OverrideAvailability
     var phase: Phase = .off
     /// Last look at the menu bar. `nil`: not looked yet, or no way to tell.
     var isIconGone: Bool?
-    var apps: [App] = []
 
     /// The switch must stay usable while something is left to put back.
     var canToggle: Bool { availability == .available || phase != .off }
@@ -41,39 +34,21 @@ struct ProtectionOverrideState: Equatable {
 /// is even looked at.
 @MainActor
 final class ProtectionOverrideController {
-    struct Configuration: Equatable {
-        var isEnabled = false
-        var hidesAllApps = false
-        var trusted: Set<String> = []
-
-        init(isEnabled: Bool = false, hidesAllApps: Bool = false, trusted: Set<String> = []) {
-            self.isEnabled = isEnabled
-            self.hidesAllApps = hidesAllApps
-            self.trusted = trusted
-        }
-
-        init(_ settings: NativeSettings) {
-            self.init(isEnabled: settings.hideProtectionOverride,
-                      hidesAllApps: settings.hideProtectionOverrideForAllApps,
-                      trusted: Set(settings.trustedOverrideApps ?? []))
-        }
-    }
-
     enum Preparation: Equatable {
-        /// Access is there. `suggested` are the apps to trust the first time.
-        case ready(suggested: [String])
+        /// SuperTools can use both locations.
+        case ready
         case cancelled
         case failed(OverrideSettingsEditor.Failure)
     }
 
-    /// SuperTools' own capsule is always hidden: its menu capture and pasting use
-    /// the same permission, and the user just turned this on in SuperTools.
+    /// SuperTools uses the same permission for menu capture and pasting, so it can
+    /// have a capsule of its own before macOS lists it.
     nonisolated static let ownID = SettingsStore.bundleIdentifier
 
     var onChange: ((ProtectionOverrideState) -> Void)?
     private(set) var state: ProtectionOverrideState { didSet { if state != oldValue { onChange?(state) } } }
 
-    private var configuration = Configuration()
+    private var isEnabled = false
     private let editor: OverrideSettingsEditor
     private let queue = DispatchQueue(label: "com.supertools.override", qos: .utility)
     private var keeper: FallbackIconKeeper?
@@ -83,8 +58,6 @@ final class ProtectionOverrideController {
     private var notificationTokens: [(NotificationCenter, NSObjectProtocol)] = []
     private var didRestoreBookmarks = false
     private var isPassScheduled = false
-    /// Apps that lost trust since the last pass.
-    private var revealed: Set<String> = []
     /// Bumped on every start and stop, so late results of an earlier run are dropped.
     private var run = 0
 
@@ -114,9 +87,8 @@ final class ProtectionOverrideController {
         let editor = self.editor
         let snapshot = await onQueue { Result { try editor.snapshot() } }
         switch snapshot {
-        case .success(let snapshot):
-            let ids = Set(snapshot.active.map(\.id)).union(snapshot.hidden).subtracting([Self.ownID])
-            return .ready(suggested: ids.sorted())
+        case .success:
+            return .ready
         case .failure(let error):
             return .failed(error as? OverrideSettingsEditor.Failure ?? .unknownFormat)
         }
@@ -126,20 +98,11 @@ final class ProtectionOverrideController {
 
     /// Brings the Mac in line with the settings. Also the way back after a crash:
     /// a backup on disk while the switch is off means a restore is still owed.
-    func apply(_ new: Configuration) {
-        let old = configuration
-        configuration = new
-        if new.isEnabled {
-            guard state.availability == .available else { return }
-            if keeper == nil {
-                start()
-            } else if new != old {
-                // Taking trust away shows the capsule, even one the user had hidden in
-                // System Settings before. (What was hidden then is in the backup.)
-                revealed.formUnion(old.trusted.subtracting(new.trusted))
-                revealed.subtract(new.trusted)
-                schedulePass(after: 0)
-            }
+    func setEnabled(_ enabled: Bool) {
+        isEnabled = enabled
+        if enabled {
+            guard state.availability == .available, keeper == nil else { return }
+            start()
         } else if keeper != nil || editor.hasBackup {
             stopAndRestore()
         }
@@ -147,8 +110,8 @@ final class ProtectionOverrideController {
 
     /// "Try again" on the settings page, after access was granted anew.
     func retry() {
-        if configuration.isEnabled {
-            guard keeper != nil else { return apply(configuration) }
+        if isEnabled {
+            guard keeper != nil else { return setEnabled(true) }
             state.phase = .working
             keeper?.check(completion: iconCheckHandler())
             schedulePass(after: 0)
@@ -166,7 +129,7 @@ final class ProtectionOverrideController {
         didFirstPass = false
         state.phase = .working
         state.isIconGone = nil
-        Diagnostics.log("override: on, all=\(configuration.hidesAllApps) trusted=\(configuration.trusted.count)")
+        Diagnostics.log("override: on")
 
         let keeper = FallbackIconKeeper(editor: editor, onPresence: { [weak self] presence in
             Task { @MainActor in self?.show(presence, run: run) }
@@ -234,7 +197,6 @@ final class ProtectionOverrideController {
     private func stopWatching() -> (_ timeout: TimeInterval?) -> Void {
         run += 1
         isPassScheduled = false
-        revealed = []
         checkTimer?.invalidate()
         checkTimer = nil
         for (center, token) in notificationTokens { center.removeObserver(token) }
@@ -315,54 +277,23 @@ final class ProtectionOverrideController {
     }
 
     private func pass(run: Int) {
-        let configuration = self.configuration
-        let revealed = self.revealed
-        self.revealed = []
         let editor = self.editor
         queue.async {
-            let result = Result { try Self.updateCapsules(configuration, revealed: revealed, editor: editor) }
-            let apps = (try? result.get()).map { Self.apps(in: $0, trusted: configuration.trusted) }
+            let result = Result { try Self.hideAllCapsules(editor: editor) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.run == run else { return }
-                if let apps { self.state.apps = apps }
-                self.show(result.map { _ in () })
+                self.show(result)
             }
         }
     }
 
-    /// One pass over the capsules: hides what should be hidden, and shows again
-    /// what SuperTools hid and no longer should, plus `revealed`. Other capsules the
-    /// user hid in System Settings stay hidden.
-    nonisolated static func updateCapsules(_ configuration: Configuration, revealed: Set<String> = [],
-                                           editor: OverrideSettingsEditor,
-                                           tapOwners: () -> [String] = OverrideClients.tapOwners)
-        throws -> OverrideSettingsEditor.Snapshot {
-        var snapshot = try editor.snapshot()
-        var wanted = configuration.trusted.union([ownID])
-        if configuration.hidesAllApps {
-            wanted.formUnion(snapshot.active.map(\.id))
-            wanted.formUnion(tapOwners())
-        }
-        let hide = wanted.subtracting(snapshot.hidden).sorted()
-        if !hide.isEmpty { snapshot.hidden = try editor.setLiveActivity(hidden: true, clients: hide) }
-        if !configuration.hidesAllApps {
-            let show = editor.hiddenBySuperTools().union(revealed).subtracting(wanted)
-                .intersection(snapshot.hidden).sorted()
-            if !show.isEmpty { snapshot.hidden = try editor.setLiveActivity(hidden: false, clients: show) }
-        }
-        return snapshot
-    }
-
-    /// Apps for the trust list: those in use now and those trusted before.
-    nonisolated static func apps(in snapshot: OverrideSettingsEditor.Snapshot, trusted: Set<String>,
-                                 name: (String) -> String = OverrideClients.displayName) -> [ProtectionOverrideState.App] {
-        var names = Dictionary(snapshot.active.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        for id in trusted where names[id] == nil { names[id] = name(id) }
-        names[ownID] = nil
-        let apps = names.map { id, name in
-            ProtectionOverrideState.App(id: id, name: name, isTrusted: trusted.contains(id))
-        }
-        return apps.sorted { ($0.name.lowercased(), $0.id) < ($1.name.lowercased(), $1.id) }
+    /// Hides the capsule of every app that uses Protection Override right now, and
+    /// SuperTools' own. Nothing is shown again until the feature is turned off.
+    nonisolated static func hideAllCapsules(editor: OverrideSettingsEditor,
+                                            tapOwners: () -> [String] = OverrideClients.tapOwners) throws {
+        let snapshot = try editor.snapshot()
+        let clients = Set(snapshot.active).union(tapOwners()).union([ownID]).subtracting(snapshot.hidden)
+        if !clients.isEmpty { try editor.hideCapsules(of: clients.sorted()) }
     }
 
     // MARK: - Results

@@ -142,7 +142,7 @@ struct OverrideSettingsEditorTests {
             preferences.visibility[.currentHost] = .value(true)
             let editor = OverrideSettingsEditor(preferences: preferences, store: store)
 
-            try editor.setLiveActivity(hidden: true, clients: ["a", "b"])
+            try editor.hideCapsules(of: ["a", "b"])
             try editor.turnOffIcon(leaveAllowed: false)
             #expect(preferences.hidden == ["com.user.hidden", "a", "b"])
             #expect(preferences.visibility == [.currentHost: .value(false), .anyHost: .value(false)])
@@ -165,13 +165,13 @@ struct OverrideSettingsEditorTests {
             // Each round is a fresh process: after a crash, an update or a second switch-on.
             for round in ["a", "b", "c"] {
                 let editor = OverrideSettingsEditor(preferences: preferences, store: store)
-                try editor.setLiveActivity(hidden: true, clients: ["mine", "a", round])
+                try editor.hideCapsules(of: ["mine", "a", round])
                 try editor.turnOffIcon(leaveAllowed: false)
                 #expect(editor.setIconAllowed(true))
                 #expect(editor.setIconAllowed(false))
             }
             let backup = try store.load()
-            #expect(backup.liveActivityHidden == ["a": false, "b": false, "c": false])
+            #expect(backup.hiddenClients.sorted() == ["a", "b", "c"])
             #expect(backup.originalHiddenClients == ["mine"])
             #expect(backup.visibility == [.currentHost: .missing, .anyHost: .missing])
 
@@ -185,7 +185,7 @@ struct OverrideSettingsEditorTests {
         try withStore { store in
             let preferences = FakePreferences()
             let editor = OverrideSettingsEditor(preferences: preferences, store: store)
-            try editor.setLiveActivity(hidden: true, clients: ["a"])
+            try editor.hideCapsules(of: ["a"])
             #expect(preferences.hidden == ["a"])
             try editor.restore()
             #expect(preferences.domain?.keys.contains(OverrideTarget.hiddenClientsKey) == false)
@@ -197,8 +197,8 @@ struct OverrideSettingsEditorTests {
             let preferences = FakePreferences(hidden: ["other"])
             preferences.savesRequests = false
             let editor = OverrideSettingsEditor(preferences: preferences, store: store)
-            let saved = try editor.setLiveActivity(hidden: true, clients: ["a"])
-            #expect(saved == ["other", "a"])
+            try editor.hideCapsules(of: ["a"])
+            #expect(preferences.hidden == ["other", "a"])
             #expect(preferences.requests == 1)
         }
     }
@@ -210,7 +210,7 @@ struct OverrideSettingsEditorTests {
             preferences.savesDefaults = false
             let editor = OverrideSettingsEditor(preferences: preferences, store: store)
             #expect(throws: OverrideSettingsEditor.Failure.noAccess) {
-                try editor.setLiveActivity(hidden: true, clients: ["a"])
+                try editor.hideCapsules(of: ["a"])
             }
             let owed = try store.load()
             #expect(owed.isEmpty)
@@ -230,11 +230,11 @@ struct OverrideSettingsEditorTests {
 
             preferences.domain?[OverrideTarget.hiddenClientsKey] = ["a": 1]
             #expect(throws: OverrideSettingsEditor.Failure.unknownFormat) {
-                try editor.setLiveActivity(hidden: true, clients: ["b"])
+                try editor.hideCapsules(of: ["b"])
             }
             preferences.domain = nil
             #expect(throws: OverrideSettingsEditor.Failure.noAccess) {
-                try editor.setLiveActivity(hidden: true, clients: ["b"])
+                try editor.hideCapsules(of: ["b"])
             }
         }
     }
@@ -246,7 +246,7 @@ struct OverrideSettingsEditorTests {
             try damaged.write(to: store.fileURL)
             let preferences = FakePreferences(hidden: [], tracked: entry(agent, allowed: true))
             let editor = OverrideSettingsEditor(preferences: preferences, store: store)
-            #expect(throws: OverrideSettingsEditor.Failure.backup) { try editor.setLiveActivity(hidden: true, clients: ["a"]) }
+            #expect(throws: OverrideSettingsEditor.Failure.backup) { try editor.hideCapsules(of: ["a"]) }
             #expect(throws: OverrideSettingsEditor.Failure.backup) { try editor.turnOffIcon(leaveAllowed: false) }
             #expect(preferences.hidden == [])
             #expect(TrackedApplications.isAllowed(agent, in: preferences.entries) == true)
@@ -258,7 +258,7 @@ struct OverrideSettingsEditorTests {
         try withStore { store in
             let preferences = FakePreferences(tracked: entry(agent, allowed: true))
             let editor = OverrideSettingsEditor(preferences: preferences, store: store)
-            try editor.setLiveActivity(hidden: true, clients: ["a"])
+            try editor.hideCapsules(of: ["a"])
             try editor.turnOffIcon(leaveAllowed: false)
             preferences.isListReadable = false
             #expect(throws: OverrideSettingsEditor.Failure.noAccess) { try editor.restore() }
@@ -275,7 +275,7 @@ struct OverrideSettingsEditorTests {
     @Test func backupIsPrivateAndReadable() throws {
         try withStore { store in
             var backup = OverrideBackup()
-            backup.liveActivityHidden = ["a": false, "/usr/local/bin/tool": true]
+            backup.hiddenClients = ["a", "/Applications/截图.app/tool"]
             backup.originalHiddenClients = ["/usr/local/bin/tool"]
             backup.visibility = [.currentHost: .value(true), .anyHost: .missing]
             backup.trackedPairs = [entry(agent, allowed: true)]
@@ -284,7 +284,7 @@ struct OverrideSettingsEditorTests {
             #expect(mode == 0o600)
             #expect(try String(contentsOf: store.fileURL, encoding: .utf8).hasPrefix("<?xml"))
             let loaded = try store.load()
-            #expect(loaded.liveActivityHidden == backup.liveActivityHidden)
+            #expect(loaded.hiddenClients == backup.hiddenClients)
             #expect(loaded.originalHiddenClients == backup.originalHiddenClients)
             #expect(loaded.visibility == backup.visibility)
             #expect(loaded.trackedPairs?.count == 1)
@@ -297,59 +297,36 @@ struct OverrideSettingsEditorTests {
 // MARK: - Which capsules
 
 struct ProtectionOverridePolicyTests {
-    private typealias Configuration = ProtectionOverrideController.Configuration
-
     private func state(_ ids: [String]) throws -> Data {
         let clients = ids.map { ["client": ["identityKey": "bundle:\($0)", "displayName": "App \($0)"]] }
         return try PropertyListSerialization.data(fromPropertyList: ["clients": clients], format: .binary, options: 0)
     }
 
-    @Test func aNewAppKeepsItsCapsuleUntilTrusted() throws {
-        try withStore { store in
-            let preferences = FakePreferences()
-            preferences.domain?[OverrideTarget.displayStateKey] = try state(["known", "stranger"])
-            let editor = OverrideSettingsEditor(preferences: preferences, store: store)
-            let own = ProtectionOverrideController.ownID
-            func update(_ configuration: Configuration, revealed: Set<String> = []) throws -> Set<String> {
-                let snapshot = try ProtectionOverrideController.updateCapsules(
-                    configuration, revealed: revealed, editor: editor, tapOwners: { ["tapper"] })
-                return Set(snapshot.hidden)
-            }
-            #expect(try update(Configuration(isEnabled: true, trusted: ["known"])) == ["known", own])
-            #expect(try update(Configuration(isEnabled: true, hidesAllApps: true, trusted: ["known"]))
-                    == ["known", "stranger", "tapper", own])
-            // Back to the list: only what SuperTools hid for the wider mode returns.
-            #expect(try update(Configuration(isEnabled: true, trusted: ["known"])) == ["known", own])
-            #expect(try update(Configuration(isEnabled: true)) == [own])
-            try editor.restore()
-            #expect((preferences.hidden ?? []).isEmpty)
-        }
-    }
-
-    @Test func theUsersOwnChoiceStaysUnlessTrustIsTakenAway() throws {
+    /// Every app is covered, also one that starts using the permission later.
+    @Test func hidesEveryAppIncludingNewOnes() throws {
         try withStore { store in
             let preferences = FakePreferences(hidden: ["mine"])
             let editor = OverrideSettingsEditor(preferences: preferences, store: store)
             let own = ProtectionOverrideController.ownID
-            let off = Configuration(isEnabled: true)
-            var hidden = try ProtectionOverrideController.updateCapsules(off, editor: editor, tapOwners: { [] }).hidden
-            #expect(hidden == ["mine", own])
-            hidden = try ProtectionOverrideController.updateCapsules(off, revealed: ["mine"], editor: editor, tapOwners: { [] }).hidden
-            #expect(hidden == [own])
+            func pass(active: [String], tapOwners: [String] = []) throws -> Set<String> {
+                preferences.domain?[OverrideTarget.displayStateKey] = try state(active)
+                try ProtectionOverrideController.hideAllCapsules(editor: editor, tapOwners: { tapOwners })
+                return Set(preferences.hidden ?? [])
+            }
+            #expect(try pass(active: ["a"]) == ["mine", "a", own])
+            #expect(try pass(active: ["a", "new"], tapOwners: ["tapper"]) == ["mine", "a", "new", "tapper", own])
+            // An app that quit stays hidden for its next launch; nothing is written twice.
+            let requests = preferences.requests
+            #expect(try pass(active: ["new"]) == ["mine", "a", "new", "tapper", own])
+            #expect(preferences.requests == requests)
+            // What the user hid in System Settings before is not SuperTools' to show.
             try editor.restore()
             #expect(preferences.hidden == ["mine"])
         }
     }
 
-    @Test func listsActiveAndTrustedApps() throws {
-        let data = try state(["b", "a", "b"])
-        let active = try #require(OverrideClients.active(in: data))
-        #expect(active == [OverrideClient(id: "b", name: "App b"), OverrideClient(id: "a", name: "App a")])
-        let snapshot = OverrideSettingsEditor.Snapshot(
-            active: active + [OverrideClient(id: ProtectionOverrideController.ownID, name: "SuperTools")], hidden: [])
-        let apps = ProtectionOverrideController.apps(in: snapshot, trusted: ["a", "gone"], name: { "Z \($0)" })
-        #expect(apps.map(\.id) == ["a", "b", "gone"])
-        #expect(apps.map(\.isTrusted) == [true, false, true])
+    @Test func readsWhoUsesTheOverride() throws {
+        #expect(OverrideClients.active(in: try state(["b", "a", "b"])) == ["b", "a"])
         #expect(OverrideClients.active(in: nil) == [])
         #expect(OverrideClients.active(in: Data("x".utf8)) == nil)
         #expect(OverrideClients.normalized("path:/bin/tool") == "/bin/tool")
@@ -445,18 +422,22 @@ struct ProtectionOverrideRunTests {
         let store = OverrideBackupStore(fileURL: directory.appendingPathComponent("backup.plist"))
         let list = entry(agent, allowed: true)
         let preferences = FakePreferences(hidden: ["mine"], tracked: list)
+        let active = ["clients": [["client": ["identityKey": "bundle:app"]]]]
+        preferences.domain?[OverrideTarget.displayStateKey] =
+            try PropertyListSerialization.data(fromPropertyList: active, format: .binary, options: 0)
         let editor = OverrideSettingsEditor(preferences: preferences, store: store)
         let controller = ProtectionOverrideController(editor: editor, availability: .available)
 
-        controller.apply(.init(isEnabled: true, trusted: ["app"]))
+        controller.setEnabled(true)
         #expect(controller.state.phase == .working)
         #expect(try await eventually { controller.state.phase == .active })
-        #expect(preferences.hidden == ["mine", "app", ProtectionOverrideController.ownID])
+        // Other programs on this Mac with an event tap may be in the list as well.
+        #expect(Set(preferences.hidden ?? []).isSuperset(of: ["mine", "app", ProtectionOverrideController.ownID]))
         #expect(preferences.visibility[.anyHost] == .value(false))
         #expect(store.exists)
         #expect(try await eventually { self.logProcesses() == 1 })
 
-        controller.apply(.init(isEnabled: false, trusted: ["app"]))
+        controller.setEnabled(false)
         #expect(try await eventually { controller.state.phase == .off })
         #expect(preferences.hidden == ["mine"])
         #expect(equal(preferences.entries, list))
@@ -464,15 +445,15 @@ struct ProtectionOverrideRunTests {
         #expect(try await eventually { self.logProcesses() == 0 })
 
         // Off again before the start has even begun.
-        controller.apply(.init(isEnabled: true))
-        controller.apply(.init(isEnabled: false))
+        controller.setEnabled(true)
+        controller.setEnabled(false)
         #expect(try await eventually { controller.state.phase == .off })
         #expect(try await eventually { self.logProcesses() == 0 })
         #expect(equal(preferences.entries, list))
 
         // Quitting keeps the change and the backup; the next launch, with the switch
         // off by then, still restores.
-        controller.apply(.init(isEnabled: true, trusted: ["app"]))
+        controller.setEnabled(true)
         #expect(try await eventually { controller.state.phase == .active })
         controller.stopForTermination()
         #expect(try await eventually { self.logProcesses() == 0 })
@@ -480,7 +461,7 @@ struct ProtectionOverrideRunTests {
         #expect(store.exists)
         let next = ProtectionOverrideController(
             editor: OverrideSettingsEditor(preferences: preferences, store: store), availability: .functionMissing)
-        next.apply(.init(isEnabled: false))
+        next.setEnabled(false)
         #expect(try await eventually { next.state.phase == .off && !store.exists })
         #expect(preferences.hidden == ["mine"])
         #expect(equal(preferences.entries, list))
@@ -692,8 +673,8 @@ struct SystemOverridePreferencesTests {
 
         let store = OverrideBackupStore(fileURL: directory.appendingPathComponent("backup.plist"))
         let editor = OverrideSettingsEditor(preferences: preferences, store: store)
-        #expect(try editor.setLiveActivity(hidden: true, clients: ["a"])
-                == others + ["a"])
+        try editor.hideCapsules(of: ["a"])
+        #expect(try editor.snapshot().hidden == others + ["a"])
         try editor.turnOffIcon(leaveAllowed: false)
         #expect(editor.isIconAllowed() == false)
         for scope in OverrideVisibilityScope.allCases {
@@ -726,9 +707,7 @@ struct ProtectionOverrideSettingsTests {
     @Test func isOffByDefaultAndSurvivesARoundTrip() throws {
         let legacy = try JSONDecoder().decode(NativeSettings.self, from: Data(#"{"pasteOnSelect":true}"#.utf8))
         #expect(!legacy.hideProtectionOverride)
-        #expect(!legacy.hideProtectionOverrideForAllApps)
-        #expect(legacy.trustedOverrideApps == nil)
-        let settings = NativeSettings(hideProtectionOverride: true, trustedOverrideApps: ["a"])
+        let settings = NativeSettings(hideProtectionOverride: true)
         let decoded = try JSONDecoder().decode(NativeSettings.self, from: JSONEncoder().encode(settings))
         #expect(decoded == settings)
     }
@@ -753,23 +732,15 @@ struct ProtectionOverrideSettingsTests {
         #expect(applied.isEmpty)
         #expect(toggle.state == .off)
 
-        answer = .ready(suggested: ["com.example.a", "com.example.b"])
+        answer = .ready
         try await turnOn()
         #expect(applied.last?.hideProtectionOverride == true)
-        #expect(applied.last?.hideProtectionOverrideForAllApps == false)
-        #expect(applied.last?.trustedOverrideApps == ["com.example.a", "com.example.b"])
-
-        panel.protectionState.phase = .active
-        panel.protectionState.apps = [.init(id: "com.example.a", name: "A", isTrusted: true)]
-        let box = try #require(find("protection.app.com.example.a", as: NSButton.self, in: root))
-        box.performClick(nil)
-        #expect(applied.last?.trustedOverrideApps == ["com.example.b"])
-
         toggle.performClick(nil)
         #expect(applied.last?.hideProtectionOverride == false)
-        // The choice is kept for the next time; the suggestion is only for the first.
-        try await turnOn()
-        #expect(applied.last?.trustedOverrideApps == ["com.example.b"])
+    }
+
+    @Test @MainActor func thePageSaysThatNewAppsAreHiddenToo() {
+        #expect(SettingsPanel.protectionFootnote(.available).contains("新的 App 拿到这项权限时也不会再显示胶囊"))
     }
 
     /// The window has a fixed size, so the page has to fit above the status line.
@@ -777,23 +748,21 @@ struct ProtectionOverrideSettingsTests {
         func labels(in view: NSView) -> [NSTextField] {
             ((view as? NSTextField).map { [$0] } ?? []) + view.subviews.flatMap { labels(in: $0) }
         }
-        let apps = (0..<30).map { ProtectionOverrideState.App(id: "app.\($0)", name: "App \($0)", isTrusted: true) }
         for (phase, gone) in [(ProtectionOverrideState.Phase.active, true), (.active, false), (.active, nil),
                               (.needsAccess, nil), (.restoreFailed, nil), (.backupUnusable, nil)] as [(ProtectionOverrideState.Phase, Bool?)] {
-            let panel = SettingsPanel(settings: NativeSettings(hideProtectionOverride: true, trustedOverrideApps: apps.map(\.id)))
-            panel.protectionState = ProtectionOverrideState(availability: .available, phase: phase, isIconGone: gone, apps: apps)
+            let panel = SettingsPanel(settings: NativeSettings(hideProtectionOverride: true))
+            panel.protectionState = ProtectionOverrideState(availability: .available, phase: phase, isIconGone: gone)
             panel.selectProtectionSection()
             let root = try #require(panel.window?.contentView)
             root.layoutSubtreeIfNeeded()
-            let first = try #require(find("protection.app.app.0", as: NSButton.self, in: root))
-            let list = try #require(first.enclosingScrollView)
-            let frame = list.convert(list.bounds, to: root)
-            // Two status lines end at 16 + 28 pt from the bottom.
-            #expect(frame.minY >= 46, "\(phase): 列表底边 \(frame.minY)")
-            #expect(frame.height >= 60)
+            let toggle = try #require(find("protection.switch", as: NSSwitch.self, in: root))
             #expect(root.bounds.size == CGSize(width: 680, height: 470))
-            let top = list.convert(first.convert(first.bounds, to: list), to: root).maxY
-            #expect(top <= frame.maxY + 1 && top > frame.maxY - 30, "第一个 App 在列表顶端")
+            #expect(root.bounds.contains(toggle.convert(toggle.bounds, to: root)))
+            let detail = try #require(labels(in: root).first {
+                $0.stringValue == SettingsPanel.protectionStatus(panel.protectionState, isOn: true).detail
+            })
+            // Two status lines end at 16 + 28 pt from the bottom.
+            #expect(detail.convert(detail.bounds, to: root).minY >= 46)
             for label in labels(in: root) where label.stringValue.count > 12 && !label.isHiddenOrHasHiddenAncestor {
                 let needed = label.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: label.bounds.width, height: 1000)).height ?? 0
                 #expect(label.bounds.height + 1 >= needed, "\(label.stringValue) 被截断")
@@ -821,7 +790,7 @@ struct ProtectionOverrideSettingsTests {
             let preferences = FakePreferences(hidden: ["mine"], tracked: entry(agent, allowed: true))
             let controller = ProtectionOverrideController(
                 editor: OverrideSettingsEditor(preferences: preferences, store: store), availability: .available)
-            controller.apply(.init())
+            controller.setEnabled(false)
             controller.stopForTermination()
             #expect(controller.state.phase == .off)
             #expect(preferences.requests == 0)

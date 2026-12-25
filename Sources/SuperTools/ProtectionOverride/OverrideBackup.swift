@@ -14,8 +14,9 @@ struct OverrideBackup {
         case value(Bool)
     }
 
-    /// Client id → whether its capsule was already hidden before SuperTools.
-    var liveActivityHidden: [String: Bool] = [:]
+    /// Clients whose capsule showed until SuperTools hid it. Those the user had
+    /// hidden in System Settings are not in here and stay hidden.
+    var hiddenClients: [String] = []
     /// The complete hidden-clients list at the first change. `nil` until then;
     /// kept so the file can also be used to restore by hand.
     var originalHiddenClients: [String]?
@@ -27,15 +28,15 @@ struct OverrideBackup {
     var trackedPairs: [[Any]]?
 
     var isEmpty: Bool {
-        liveActivityHidden.isEmpty && visibility.isEmpty && trackedPairs == nil
+        hiddenClients.isEmpty && visibility.isEmpty && trackedPairs == nil
     }
 
     // MARK: - Property list
 
     private enum Key {
         static let version = "version"
-        static let liveActivity = "liveActivityHidden"
-        static let hiddenClients = "originalHiddenClients"
+        static let hiddenClients = "clientsHiddenBySuperTools"
+        static let originalClients = "originalHiddenClients"
         static let hiddenClientsExisted = "hiddenClientsKeyExisted"
         static let visibility = "statusItemVisibility"
         static let tracked = "trackedApplicationsPairs"
@@ -48,10 +49,10 @@ struct OverrideBackup {
     init(propertyList: Any) throws {
         guard let root = propertyList as? [String: Any],
               root[Key.version] as? Int == Self.currentVersion,
-              let live = root[Key.liveActivity] as? [String: Bool],
+              let hidden = root[Key.hiddenClients] as? [String],
               let visible = root[Key.visibility] as? [String: Any] else { throw OverrideBackupError.unreadable }
-        liveActivityHidden = live
-        originalHiddenClients = root[Key.hiddenClients] as? [String]
+        hiddenClients = hidden
+        originalHiddenClients = root[Key.originalClients] as? [String]
         hiddenClientsKeyExisted = root[Key.hiddenClientsExisted] as? Bool ?? true
         for (name, value) in visible {
             guard let scope = OverrideVisibilityScope(rawValue: name) else { throw OverrideBackupError.unreadable }
@@ -72,7 +73,7 @@ struct OverrideBackup {
     var propertyList: [String: Any] {
         var root: [String: Any] = [
             Key.version: Self.currentVersion,
-            Key.liveActivity: liveActivityHidden,
+            Key.hiddenClients: hiddenClients,
             Key.hiddenClientsExisted: hiddenClientsKeyExisted
         ]
         root[Key.visibility] = Dictionary(uniqueKeysWithValues: visibility.map { scope, value -> (String, Any) in
@@ -81,7 +82,7 @@ struct OverrideBackup {
             case .value(let flag): return (scope.rawValue, flag)
             }
         })
-        if let originalHiddenClients { root[Key.hiddenClients] = originalHiddenClients }
+        if let originalHiddenClients { root[Key.originalClients] = originalHiddenClients }
         if let trackedPairs { root[Key.tracked] = trackedPairs }
         return root
     }

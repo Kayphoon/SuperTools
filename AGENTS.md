@@ -69,7 +69,7 @@
    - 私有函数 `_AXAPIUsageSetLiveActivityHiddenForClient` 只在 `--live-activity-helper` 子进程里调用，主进程只检查它是否存在。
    - 改动任何一项之前必须先把原值写入 `~/Library/Application Support/com.supertools.app/protection-override-backup.plist`（目录 `0700`、文件 `0600`）；已记录的原值**不得**被覆盖，备份读写失败时**不得**改动系统设置。全部恢复并核对后才删除备份。
    - 只改自己的条目：`APIUsageLiveActivityHiddenClients` 只增删相关 App，`trackedApplications` 只改 `com.apple.accessibility.AXVisualSupportAgent` 的 `isAllowed`；读不到或格式不认识时**不得**写回。
-   - 默认只隐藏信任列表里的 App，陌生 App 的胶囊照常出现；「没信任的 App 也隐藏」必须由用户自己打开。
+   - 打开后对所有 App 隐藏，包括新出现的（用户 2026-12-25 决定，不做信任列表）；设置页必须写明新 App 拿到权限时也不会再显示胶囊。
    - 退出时停掉 `log` 子进程，并让图标条目停在「不允许」；退出**不**恢复原设置（自动更新会重启应用），只有关闭开关才恢复。启动时若开关已关而备份仍在，继续恢复。
 
 ## 验证

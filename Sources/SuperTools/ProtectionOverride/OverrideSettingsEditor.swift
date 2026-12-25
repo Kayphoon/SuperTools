@@ -37,7 +37,7 @@ final class OverrideSettingsEditor: @unchecked Sendable {
     // MARK: - Capsules
 
     struct Snapshot {
-        var active: [OverrideClient]
+        var active: [String]
         var hidden: [String]
     }
 
@@ -48,15 +48,14 @@ final class OverrideSettingsEditor: @unchecked Sendable {
                         hidden: hidden)
     }
 
-    /// Hides or shows the capsule of `clients`. Returns the hidden list as saved.
-    @discardableResult
-    func setLiveActivity(hidden: Bool, clients: [String]) throws -> [String] {
+    /// Hides the capsule of `clients`. Those already hidden are left alone.
+    func hideCapsules(of clients: [String]) throws {
         capsuleLock.lock()
         defer { capsuleLock.unlock() }
         guard let domain = preferences.universalAccess() else { throw Failure.noAccess }
         guard let before = OverrideClients.hidden(in: domain) else { throw Failure.unknownFormat }
-        let pending = clients.filter { before.contains($0) != hidden }
-        guard !pending.isEmpty else { return before }
+        let pending = clients.filter { !before.contains($0) }
+        guard !pending.isEmpty else { return }
 
         var recorded: [String] = []
         try updateBackup { backup in
@@ -64,28 +63,25 @@ final class OverrideSettingsEditor: @unchecked Sendable {
                 backup.originalHiddenClients = before
                 backup.hiddenClientsKeyExisted = domain[OverrideTarget.hiddenClientsKey] != nil
             }
-            for id in pending where backup.liveActivityHidden[id] == nil {
-                backup.liveActivityHidden[id] = !hidden
+            for id in pending where !backup.hiddenClients.contains(id) {
+                backup.hiddenClients.append(id)
                 recorded.append(id)
             }
         }
-        let saved = try write(hidden: hidden, clients: pending, before: before)
-        let failed = pending.filter { saved.contains($0) != hidden }
+        let saved = try write(hidden: true, clients: pending)
+        let failed = pending.filter { !saved.contains($0) }
+        Diagnostics.log("override: capsule hidden for \(pending.count - failed.count)/\(pending.count) app(s)")
+        guard !failed.isEmpty else { return }
+        // Not changed after all, so there is nothing to put back.
         try updateBackup { backup in
-            // Not changed after all, so there is nothing to put back.
-            for id in recorded where failed.contains(id) { backup.liveActivityHidden[id] = nil }
-            // Back to the original by this change.
-            for id in pending where !failed.contains(id) && backup.liveActivityHidden[id] == hidden {
-                backup.liveActivityHidden[id] = nil
-            }
+            backup.hiddenClients.removeAll { recorded.contains($0) && failed.contains($0) }
         }
-        Diagnostics.log("override: capsule \(hidden ? "hidden" : "shown") for \(pending.count - failed.count)/\(pending.count) app(s)")
-        guard failed.isEmpty else { throw Failure.noAccess }
-        return saved
+        throw Failure.noAccess
     }
 
     /// macOS's own function first, then `defaults` for whatever it did not save.
-    private func write(hidden: Bool, clients: [String], before: [String]) throws -> [String] {
+    /// Returns the list as saved.
+    private func write(hidden: Bool, clients: [String]) throws -> [String] {
         preferences.requestLiveActivity(hidden: hidden, clients: clients)
         let afterRequest = try snapshot().hidden
         let unsaved = clients.filter { afterRequest.contains($0) != hidden }
@@ -101,12 +97,6 @@ final class OverrideSettingsEditor: @unchecked Sendable {
         var result = current
         for id in clients where !result.contains(id) { result.append(id) }
         return result
-    }
-
-    /// Clients whose capsule SuperTools hid, as opposed to the user in System Settings.
-    func hiddenBySuperTools() -> Set<String> {
-        let backup = (try? loadBackup()) ?? OverrideBackup()
-        return Set(backup.liveActivityHidden.filter { !$0.value }.keys)
     }
 
     // MARK: - Fallback icon
@@ -190,19 +180,15 @@ final class OverrideSettingsEditor: @unchecked Sendable {
         capsuleLock.lock()
         defer { capsuleLock.unlock() }
         let backup = try loadBackup()
-        guard !backup.liveActivityHidden.isEmpty else { return }
-        for hidden in [true, false] {
-            let ids = backup.liveActivityHidden.filter { $0.value == hidden }.map(\.key).sorted()
-            let before = try snapshot().hidden
-            let pending = ids.filter { before.contains($0) != hidden }
-            if !pending.isEmpty { _ = try write(hidden: hidden, clients: pending, before: before) }
-        }
-        let saved = try snapshot().hidden
-        guard backup.liveActivityHidden.allSatisfy({ saved.contains($0.key) == $0.value }) else { throw Failure.noAccess }
+        guard !backup.hiddenClients.isEmpty else { return }
+        let hidden = try snapshot().hidden
+        let pending = backup.hiddenClients.filter { hidden.contains($0) }
+        let saved = pending.isEmpty ? hidden : try write(hidden: false, clients: pending)
+        guard !backup.hiddenClients.contains(where: saved.contains) else { throw Failure.noAccess }
         // There was no list before; leave none behind.
         if saved.isEmpty, !backup.hiddenClientsKeyExisted { _ = preferences.writeHiddenClients(nil) }
         try updateBackup {
-            $0.liveActivityHidden = [:]
+            $0.hiddenClients = []
             $0.originalHiddenClients = nil
             $0.hiddenClientsKeyExisted = true
         }
