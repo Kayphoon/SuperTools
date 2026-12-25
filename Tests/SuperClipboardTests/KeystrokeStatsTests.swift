@@ -229,7 +229,10 @@ struct KeystrokeStatsTests {
     @Test @MainActor func settingsPageTogglesAndDrawsTheGrid() throws {
         func find<T: NSView>(_ type: T.Type, in view: NSView, where match: (T) -> Bool = { _ in true }) -> T? {
             if let hit = view as? T, match(hit) { return hit }
-            return view.subviews.lazy.compactMap { find(type, in: $0, where: match) }.first
+            for subview in view.subviews {
+                if let hit = find(type, in: subview, where: match) { return hit }
+            }
+            return nil
         }
         let panel = SettingsPanel(settings: NativeSettings())
         var applied: [Bool] = []
