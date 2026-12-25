@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26, macos-14]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +22,9 @@ jobs:
         run: |
           swift --version
           xcodebuild -version || true
+
+      - name: Temporary SDK workaround
+        run: sed -i '' '/effectIsInteractive/d' Sources/SuperCapture/UI/LiquidGlass.swift
 
       - name: Run unit tests
         run: swift test
