@@ -22,6 +22,13 @@ jobs:
       - name: Run unit tests
         run: swift test
 
+      - name: Temporary renders
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renders
+          path: /tmp/render-*.png
+
       - name: Package & sign macOS app bundle
         run: ./scripts/package-mac.sh --zip
 
