@@ -772,6 +772,35 @@ struct ProtectionOverrideSettingsTests {
         #expect(applied.last?.trustedOverrideApps == ["com.example.b"])
     }
 
+    /// The window has a fixed size, so the page has to fit above the status line.
+    @Test @MainActor func thePageFitsTheWindow() throws {
+        func labels(in view: NSView) -> [NSTextField] {
+            ((view as? NSTextField).map { [$0] } ?? []) + view.subviews.flatMap { labels(in: $0) }
+        }
+        let apps = (0..<30).map { ProtectionOverrideState.App(id: "app.\($0)", name: "App \($0)", isTrusted: true) }
+        for (phase, gone) in [(ProtectionOverrideState.Phase.active, true), (.active, false), (.active, nil),
+                              (.needsAccess, nil), (.restoreFailed, nil), (.backupUnusable, nil)] as [(ProtectionOverrideState.Phase, Bool?)] {
+            let panel = SettingsPanel(settings: NativeSettings(hideProtectionOverride: true, trustedOverrideApps: apps.map(\.id)))
+            panel.protectionState = ProtectionOverrideState(availability: .available, phase: phase, isIconGone: gone, apps: apps)
+            panel.selectProtectionSection()
+            let root = try #require(panel.window?.contentView)
+            root.layoutSubtreeIfNeeded()
+            let first = try #require(find("protection.app.app.0", as: NSButton.self, in: root))
+            let list = try #require(first.enclosingScrollView)
+            let frame = list.convert(list.bounds, to: root)
+            // Two status lines end at 16 + 28 pt from the bottom.
+            #expect(frame.minY >= 46, "\(phase): 列表底边 \(frame.minY)")
+            #expect(frame.height >= 60)
+            #expect(root.bounds.size == CGSize(width: 680, height: 470))
+            let top = list.convert(first.convert(first.bounds, to: list), to: root).maxY
+            #expect(top <= frame.maxY + 1 && top > frame.maxY - 30, "第一个 App 在列表顶端")
+            for label in labels(in: root) where label.stringValue.count > 12 && !label.isHiddenOrHasHiddenAncestor {
+                let needed = label.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: label.bounds.width, height: 1000)).height ?? 0
+                #expect(label.bounds.height + 1 >= needed, "\(label.stringValue) 被截断")
+            }
+        }
+    }
+
     @Test @MainActor func hostedModeHasNoSuchPage() throws {
         let panel = SettingsPanel(settings: NativeSettings(), isHosted: true)
         let root = try #require(panel.window?.contentView)
