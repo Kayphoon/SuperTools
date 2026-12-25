@@ -37,8 +37,8 @@ private final class FakePreferences: OverridePreferences {
     func requestLiveActivity(hidden: Bool, clients: [String]) {
         requests += 1
         guard savesRequests else { return }
-        domain?[OverrideTarget.hiddenClientsKey] =
-            OverrideSettingsEditor.updated(self.hidden ?? [], clients: clients, hidden: hidden)
+        let list = OverrideSettingsEditor.updated(self.hidden ?? [], clients: clients, hidden: hidden)
+        domain?[OverrideTarget.hiddenClientsKey] = list
     }
 
     func writeHiddenClients(_ clients: [String]?) -> Bool {
@@ -415,6 +415,75 @@ struct OverrideLogEventTests {
         #expect(OverrideLogEvent(line: line("OtherApp", "Creating status item 42")) == nil)
         // Another app's scene is not the fallback icon's.
         #expect(OverrideLogEvent(line: line("MenuBarAgent", "Registered new scene: com.example com.apple.appkit.status-items:\(id)")) == nil)
+    }
+
+}
+
+// MARK: - The running feature
+
+/// These start the real `/usr/bin/log`, one after the other.
+@Suite(.serialized)
+struct ProtectionOverrideRunTests {
+    private func logProcesses() -> Int {
+        let list = SystemOverridePreferences.run("/usr/bin/pgrep", ["-P", "\(getpid())", "-x", "log"])
+        return String(decoding: list.output, as: UTF8.self).split(separator: "\n").count
+    }
+
+    /// Waits for a condition the main thread has to be free for.
+    @MainActor
+    private func eventually(_ condition: () -> Bool) async throws -> Bool {
+        for _ in 0..<300 {
+            if condition() { return true }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        return condition()
+    }
+
+    @Test @MainActor func turnsOnAndBackOff() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = OverrideBackupStore(fileURL: directory.appendingPathComponent("backup.plist"))
+        let list = entry(agent, allowed: true)
+        let preferences = FakePreferences(hidden: ["mine"], tracked: list)
+        let editor = OverrideSettingsEditor(preferences: preferences, store: store)
+        let controller = ProtectionOverrideController(editor: editor, availability: .available)
+
+        controller.apply(.init(isEnabled: true, trusted: ["app"]))
+        #expect(controller.state.phase == .working)
+        #expect(try await eventually { controller.state.phase == .active })
+        #expect(preferences.hidden == ["mine", "app", ProtectionOverrideController.ownID])
+        #expect(preferences.visibility[.anyHost] == .value(false))
+        #expect(store.exists)
+        #expect(try await eventually { self.logProcesses() == 1 })
+
+        controller.apply(.init(isEnabled: false, trusted: ["app"]))
+        #expect(try await eventually { controller.state.phase == .off })
+        #expect(preferences.hidden == ["mine"])
+        #expect(equal(preferences.entries, list))
+        #expect(!store.exists)
+        #expect(try await eventually { self.logProcesses() == 0 })
+
+        // Off again before the start has even begun.
+        controller.apply(.init(isEnabled: true))
+        controller.apply(.init(isEnabled: false))
+        #expect(try await eventually { controller.state.phase == .off })
+        #expect(try await eventually { self.logProcesses() == 0 })
+        #expect(equal(preferences.entries, list))
+
+        // Quitting keeps the change and the backup; the next launch, with the switch
+        // off by then, still restores.
+        controller.apply(.init(isEnabled: true, trusted: ["app"]))
+        #expect(try await eventually { controller.state.phase == .active })
+        controller.stopForTermination()
+        #expect(try await eventually { self.logProcesses() == 0 })
+        #expect(TrackedApplications.isAllowed(agent, in: preferences.entries) == false)
+        #expect(store.exists)
+        let next = ProtectionOverrideController(
+            editor: OverrideSettingsEditor(preferences: preferences, store: store), availability: .functionMissing)
+        next.apply(.init(isEnabled: false))
+        #expect(try await eventually { next.state.phase == .off && !store.exists })
+        #expect(preferences.hidden == ["mine"])
+        #expect(equal(preferences.entries, list))
     }
 
     /// The real `log` accepts the predicate, and stopping ends it.

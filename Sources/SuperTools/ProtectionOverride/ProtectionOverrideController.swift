@@ -163,6 +163,7 @@ final class ProtectionOverrideController {
         let run = self.run
         iconFailure = nil
         capsuleFailure = nil
+        didFirstPass = false
         state.phase = .working
         state.isIconGone = nil
         Diagnostics.log("override: on, all=\(configuration.hidesAllApps) trusted=\(configuration.trusted.count)")
@@ -228,7 +229,9 @@ final class ProtectionOverrideController {
         notificationTokens.append((center, token))
     }
 
-    private func stopWatching() -> FallbackIconKeeper? {
+    /// Ends everything that watches. The returned work belongs on `queue`: a start
+    /// that was requested just before may still be waiting there.
+    private func stopWatching() -> (_ timeout: TimeInterval?) -> Void {
         run += 1
         isPassScheduled = false
         revealed = []
@@ -238,23 +241,28 @@ final class ProtectionOverrideController {
         notificationTokens = []
         observer?.stop()
         observer = nil
-        stream?.stop()
-        stream = nil
+        let stream = self.stream
+        self.stream = nil
         let keeper = self.keeper
         self.keeper = nil
+        stream?.stop()
         keeper?.cancel()
-        return keeper
+        return { timeout in
+            stream?.stop()
+            keeper?.stop(timeout: timeout)
+        }
     }
 
     private func stopAndRestore() {
         restoreBookmarksOnce()
-        let keeper = stopWatching()
+        let finish = stopWatching()
         let run = self.run
         state.phase = .restoring
         state.isIconGone = nil
         let editor = self.editor
         queue.async {
-            keeper?.stop()
+            // However long it takes: a late write must not follow the restore.
+            finish(nil)
             let result = Result { try editor.restore() }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.run == run else { return }
@@ -268,10 +276,12 @@ final class ProtectionOverrideController {
     /// the icon not allowed and lets a restore in progress finish.
     func stopForTermination() {
         guard keeper != nil || state.phase == .restoring else { return }
-        let keeper = stopWatching()
-        keeper?.stop(timeout: 1.5)
+        let finish = stopWatching()
         let done = DispatchSemaphore(value: 0)
-        queue.async { done.signal() }
+        queue.async {
+            finish(1.5)
+            done.signal()
+        }
         _ = done.wait(timeout: .now() + 3)
     }
 
@@ -359,6 +369,7 @@ final class ProtectionOverrideController {
 
     private var iconFailure: OverrideSettingsEditor.Failure?
     private var capsuleFailure: OverrideSettingsEditor.Failure?
+    private var didFirstPass = false
 
     private func iconCheckHandler() -> (Result<Void, Error>) -> Void {
         let run = self.run
@@ -373,6 +384,7 @@ final class ProtectionOverrideController {
 
     private func show(_ result: Result<Void, Error>) {
         capsuleFailure = Self.failure(in: result)
+        didFirstPass = true
         updatePhase()
     }
 
@@ -388,7 +400,7 @@ final class ProtectionOverrideController {
     private func updatePhase() {
         guard keeper != nil else { return }
         switch iconFailure ?? capsuleFailure {
-        case nil: state.phase = .active
+        case nil: state.phase = didFirstPass ? .active : .working
         case .noAccess: state.phase = .needsAccess
         case .unknownFormat: state.phase = .unknownFormat
         case .backup: state.phase = .backupUnusable

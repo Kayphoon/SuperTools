@@ -103,9 +103,9 @@ final class FallbackIconKeeper: @unchecked Sendable {
     /// Ends a flip in progress early; it still finishes with "not allowed".
     func cancel() { setCancelled(true) }
 
-    /// Returns once nothing is written anymore, or after `timeout`. The entry is
-    /// left not allowed.
-    func stop(timeout: TimeInterval = 5) {
+    /// Returns once nothing is written anymore, or after `timeout` if there is one.
+    /// The entry is left not allowed.
+    func stop(timeout: TimeInterval? = nil) {
         cancel()
         let done = DispatchSemaphore(value: 0)
         queue.async { [self] in
@@ -119,7 +119,8 @@ final class FallbackIconKeeper: @unchecked Sendable {
             }
             done.signal()
         }
-        if done.wait(timeout: .now() + timeout) == .timedOut { Diagnostics.log("override: icon work did not end in time") }
+        let limit = timeout.map { DispatchTime.now() + $0 } ?? .distantFuture
+        if done.wait(timeout: limit) == .timedOut { Diagnostics.log("override: icon work did not end in time") }
     }
 
     func handle(_ event: OverrideLogEvent) {

@@ -81,6 +81,10 @@ final class OverrideLogStream: @unchecked Sendable {
         self.onLost = onLost
     }
 
+    deinit {
+        if let process, process.isRunning { process.terminate() }
+    }
+
     func start() {
         queue.async { [self] in
             guard !wanted else { return }
