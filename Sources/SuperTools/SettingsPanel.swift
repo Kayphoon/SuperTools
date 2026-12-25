@@ -13,13 +13,14 @@ import SuperClipboard
 @MainActor
 final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     private enum Section: Int, CaseIterable {
-        case general, shortcuts, clipboard, permissions, about
+        case general, shortcuts, clipboard, keystrokes, permissions, about
 
         var title: String {
             switch self {
             case .general: return "通用"
             case .shortcuts: return "快捷键"
             case .clipboard: return "剪贴板"
+            case .keystrokes: return "敲键统计"
             case .permissions: return "权限"
             case .about: return "关于"
             }
@@ -30,6 +31,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             case .general: return "gearshape"
             case .shortcuts: return "keyboard"
             case .clipboard: return "doc.on.clipboard"
+            case .keystrokes: return "square.grid.3x3"
             case .permissions: return "lock.shield"
             case .about: return "info.circle"
             }
@@ -40,6 +42,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             case .general: return "菜单栏图标、历史粘贴与自动更新。"
             case .shortcuts: return "全局快捷键，以及截图后和历史里共用的确认键，都可以重新录制。"
             case .clipboard: return "图片原图缓存与历史上限设置。"
+            case .keystrokes: return "每天敲了多少次键盘，一天一格。"
             case .permissions: return "屏幕录制、辅助功能与开机自启动。"
             case .about: return ""
             }
@@ -384,6 +387,9 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private let autoCheckSwitch = NSSwitch()
     private let autoDownloadSwitch = NSSwitch()
     private let persistenceSwitch = NSSwitch()
+    private let keystrokeSwitch = NSSwitch()
+    private let keystrokeTodayLabel = NSTextField(labelWithString: "")
+    private let keystrokeGrid = KeystrokeGridView(emptyFill: SettingsPanel.keycap, outline: SettingsPanel.hairline)
     private let limitModeControl = ModeSegmentedControl()
     private let limitRowTitleLabel = NSTextField(labelWithString: "")
     private let limitRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
@@ -417,6 +423,10 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     var isRecordingShortcut: Bool { recordingTarget != nil }
     /// Wired by the app delegate to the clipboard store, for the storage row.
     var storageProvider: (() -> ClipboardStore.StorageUsage?)?
+    /// Wired by the app delegate to the keystroke counter; reads up to now.
+    var keystrokeProvider: (() -> KeystrokeTally)?
+    /// Hosted mode has no status menu of its own to report in and never counts.
+    private var sections: [Section] { Section.allCases.filter { !isHosted || $0 != .keystrokes } }
 
     init(settings: NativeSettings = NativeSettings(), isHosted: Bool = false) {
         self.settings = settings
@@ -464,7 +474,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             contentContainer.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
 
-        for section in Section.allCases {
+        for section in sections {
             let page = buildPage(for: section)
             page.isHidden = section != currentSection
             page.wantsLayer = true
@@ -523,7 +533,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         header.spacing = 9
 
         var rows: [NSView] = []
-        for section in Section.allCases {
+        for section in sections {
             let row = SidebarRowView(section: section)
             row.onSelect = { [weak self] selected in self?.selectSection(selected) }
             sectionRows[section] = row
@@ -570,6 +580,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         case .general: views.append(buildGeneralCard())
         case .shortcuts: views.append(contentsOf: buildShortcutCards())
         case .clipboard: views.append(buildClipboardCard())
+        case .keystrokes: views.append(buildKeystrokeCard())
         case .permissions: views.append(buildPermissionsCard())
         case .about: views.append(buildAboutCard())
         }
@@ -905,6 +916,39 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         ])
     }
 
+    private func buildKeystrokeCard() -> NSView {
+        keystrokeSwitch.target = self
+        keystrokeSwitch.action = #selector(toggleKeystrokeStats)
+        keystrokeSwitch.setAccessibilityIdentifier("keystrokes.switch")
+        keystrokeTodayLabel.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+
+        let legend = KeystrokeLegendView(emptyFill: Self.keycap, outline: Self.hairline)
+        let graph = NSView()
+        for view in [keystrokeTodayLabel, keystrokeGrid, legend] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            graph.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            keystrokeTodayLabel.topAnchor.constraint(equalTo: graph.topAnchor, constant: 11),
+            keystrokeTodayLabel.leadingAnchor.constraint(equalTo: graph.leadingAnchor),
+            keystrokeTodayLabel.trailingAnchor.constraint(lessThanOrEqualTo: graph.trailingAnchor),
+            keystrokeGrid.topAnchor.constraint(equalTo: keystrokeTodayLabel.bottomAnchor, constant: 10),
+            keystrokeGrid.leadingAnchor.constraint(equalTo: graph.leadingAnchor),
+            legend.topAnchor.constraint(equalTo: keystrokeGrid.bottomAnchor, constant: 9),
+            legend.trailingAnchor.constraint(equalTo: keystrokeGrid.trailingAnchor),
+            legend.bottomAnchor.constraint(equalTo: graph.bottomAnchor, constant: -11)
+        ])
+        return card(rows: [
+            row(label: "统计每天的敲键次数",
+                footnote: "只读 macOS 自带的按键总数，不知道也不记录按了哪些键，无需授权。每天只存一个数字，不离开这台 Mac。",
+                control: keystrokeSwitch),
+            graph,
+            row(label: "哪些不算",
+                footnote: "按住不放的连发、单独按 ⌘ ⇧ ⌥ ⌃，以及音量和亮度键。",
+                control: NSView())
+        ])
+    }
+
     private func buildAboutCard() -> NSView {
         let icon = NSImageView(image: NSApp.applicationIconImage ?? NSImage())
         icon.imageScaling = .scaleProportionallyUpOrDown
@@ -980,6 +1024,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         }
         for (key, row) in sectionRows { row.setSelected(key == section) }
         if section == .clipboard { refreshStorage() }
+        if section == .keystrokes { refreshKeystrokes() }
         if section == .permissions { refreshPermissions() }
         if changed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let fade = CABasicAnimation(keyPath: "opacity")
@@ -1043,6 +1088,21 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         limitModeControl.select(settings.clipboardLimitMode, notify: false)
         refreshLimitRow()
         refreshStorage()
+        refreshKeystrokes()
+    }
+
+    /// Only while the page is on screen: the app delegate also calls this after
+    /// every timed reading.
+    func refreshKeystrokes() {
+        keystrokeSwitch.state = settings.keystrokeStatsEnabled ? .on : .off
+        guard currentSection == .keystrokes else { return }
+        let tally = keystrokeProvider?() ?? KeystrokeTally()
+        let now = Date()
+        let calendar = KeystrokeCounter.calendar
+        keystrokeTodayLabel.stringValue = settings.keystrokeStatsEnabled
+            ? tally.todayText(now, calendar: calendar)
+            : "统计已关闭"
+        keystrokeGrid.show(tally, now: now, calendar: calendar)
     }
 
     func refreshPermissions() {
@@ -1202,6 +1262,19 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         var updated = settings
         updated.imagePersistenceEnabled = (persistenceSwitch.state == .on)
         applyUpdatedSettings(updated, message: "")
+    }
+
+    @objc private func toggleKeystrokeStats() {
+        stopRecording()
+        var updated = settings
+        updated.keystrokeStatsEnabled = (keystrokeSwitch.state == .on)
+        applyUpdatedSettings(updated, message: updated.keystrokeStatsEnabled
+                             ? "从现在开始统计，之前敲的不算"
+                             : "已停止统计，之前的记录仍保留在本机")
+    }
+
+    func selectKeystrokesSection() {
+        selectSection(.keystrokes)
     }
 
     func selectGeneralSection() {
@@ -1513,6 +1586,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
 
     func windowDidBecomeKey(_ notification: Notification) {
         refreshPermissions()
+        refreshKeystrokes()
     }
 
     func windowDidResignKey(_ notification: Notification) {

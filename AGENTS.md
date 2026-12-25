@@ -12,7 +12,7 @@
 | `Sources/SuperCapture/UI/` | 非激活多屏截图浮层（`OverlayWindowController`、`CanvasView`）与手动滚动长截图会话（`ScrollCaptureController`，拼接匹配在 `Core/ScrollStitcher.swift`） |
 | `Sources/SuperClipboard/Monitor/` | 250 ms `changeCount` 剪贴板轮询与敏感类型过滤（`PasteboardMonitor`） |
 | `Sources/SuperClipboard/Storage/` | 内存 LRU 历史仓库（`ClipboardStore`）与有界图片磁盘缓存（`ImageDiskCache`） |
-| `Sources/SuperTools/` | 菜单栏宿主（`SuperToolsApp`）、Carbon 全局热键（`GlobalHotKeys`）、历史面板（`HistoryPanel`）、设置窗口（`SettingsPanel`）、自动更新器（`Updater` / `UpdatePrompt`）与配置持久化（`NativeSettings` / `SettingsStore`） |
+| `Sources/SuperTools/` | 菜单栏宿主（`SuperToolsApp`）、Carbon 全局热键（`GlobalHotKeys`）、历史面板（`HistoryPanel`）、设置窗口（`SettingsPanel`）、每日敲键统计（`KeystrokeStats` / `KeystrokeGridView`）、自动更新器（`Updater` / `UpdatePrompt`）与配置持久化（`NativeSettings` / `SettingsStore`） |
 | `Tests/SuperCaptureTests/` | 跨屏缩放合成、马赛克像素消除与八锚点几何单元测试 |
 | `Tests/SuperClipboardTests/` | 剪贴板去重/LRU 淘汰、敏感项过滤、延迟 OCR 防篡改、50 MB 磁盘预算与设置持久化单元测试 |
 | `scripts/package-mac.sh` | Release 编译、`dist/SuperTools.app` 组装、ad-hoc `codesign` 签名、`--zip` 归档与 `--install` 本地安装脚本 |
@@ -60,6 +60,11 @@
    - 更新器仅在独立模式运行，`--hosted` 下不启动、不检查、不下载。
    - 更新来源只认 `Kayphoon/SuperTools` 的 GitHub Releases 最新版；安装包必须依次通过 Release `.sha256` 核对、Bundle ID 与版本核对、`codesign --verify --deep --strict`，且当前应用为非 ad-hoc 签名时新版的第一条 `Authority=` 必须与当前应用一致，任一不过即丢弃暂存。
    - **安装全自动**（用户 2026-11-26 决定，取代原先的手动确认）：已校验的更新暂存到 `~/Library/Caches/com.supertools.app/updates/` 后自动替换应用包，不再等用户确认；唯一例外是截图/长截图会话进行中时，安装延后到会话结束（`Updater.installGate`，每 30 秒重试）。替换由辅助脚本在主进程退出后完成，失败回滚旧包。
+
+7. **敲键统计只读总数**：
+   - `KeystrokeCounter` 只调用 `CGEventSource.counterForEventType(.hidSystemState, .keyDown)`，**不得**改用事件 tap 或全局监听，不得读取或保存键码、时间明细、前台应用；不申请任何权限。必须用 `hidSystemState`，`combinedSessionState` 会把 `PasteSynthesizer` 等合成按键算进去。
+   - `keystrokeStatsEnabled` 默认 `false`，`--hosted` 下不启动；关闭状态下不得创建 `~/Library/Application Support/com.supertools.app/keystrokes.json`（目录 `0700`、文件 `0600`）。
+   - 计数随 WindowServer 重启归零。两次读数之差只有确定属于同一天时才计入；跨天且分不清的差值必须丢弃并把相关日期标为 `incomplete`，不得估算。没有记录的日期（无条目）与 0 次必须在界面上可区分。
 
 ## 验证
 

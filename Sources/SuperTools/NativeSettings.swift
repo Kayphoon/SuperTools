@@ -123,6 +123,9 @@ struct NativeSettings: Codable, Equatable {
     /// automatically once no capture session is active.
     var autoCheckUpdates = true
     var autoDownloadUpdates = true
+    /// Keep a daily total of key presses. Off until the user asks for it, and
+    /// ignored in hosted mode.
+    var keystrokeStatsEnabled = false
 
     mutating func resolveMenuConflicts() {
         if captureShortcut.conflictsWithMenu {
@@ -147,7 +150,8 @@ struct NativeSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case captureShortcut, historyShortcut, imagePersistenceEnabled,
              clipboardLimitMode, clipboardStorageLimitMB, clipboardHistoryLimit,
-             imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates
+             imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates,
+             keystrokeStatsEnabled
     }
 
     init() {}
@@ -164,7 +168,8 @@ struct NativeSettings: Codable, Equatable {
          keepMenusOpen: Bool = false,
          hideMenuBarIcon: Bool = false,
          autoCheckUpdates: Bool = true,
-         autoDownloadUpdates: Bool = true) {
+         autoDownloadUpdates: Bool = true,
+         keystrokeStatsEnabled: Bool = false) {
         self.captureShortcut = captureShortcut
         self.historyShortcut = historyShortcut
         self.imagePersistenceEnabled = imagePersistenceEnabled
@@ -178,6 +183,7 @@ struct NativeSettings: Codable, Equatable {
         self.hideMenuBarIcon = hideMenuBarIcon
         self.autoCheckUpdates = autoCheckUpdates
         self.autoDownloadUpdates = autoDownloadUpdates
+        self.keystrokeStatsEnabled = keystrokeStatsEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -209,6 +215,7 @@ struct NativeSettings: Codable, Equatable {
         hideMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? false
         autoCheckUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoCheckUpdates) ?? true
         autoDownloadUpdates = try container.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? true
+        keystrokeStatsEnabled = try container.decodeIfPresent(Bool.self, forKey: .keystrokeStatsEnabled) ?? false
     }
 }
 
