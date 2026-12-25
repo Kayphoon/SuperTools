@@ -12,7 +12,7 @@
 | `Sources/SuperCapture/UI/` | 非激活多屏截图浮层（`OverlayWindowController`、`CanvasView`）与手动滚动长截图会话（`ScrollCaptureController`，拼接匹配在 `Core/ScrollStitcher.swift`） |
 | `Sources/SuperClipboard/Monitor/` | 250 ms `changeCount` 剪贴板轮询与敏感类型过滤（`PasteboardMonitor`） |
 | `Sources/SuperClipboard/Storage/` | 内存 LRU 历史仓库（`ClipboardStore`）与有界图片磁盘缓存（`ImageDiskCache`） |
-| `Sources/SuperTools/` | 菜单栏宿主（`SuperToolsApp`）、Carbon 全局热键（`GlobalHotKeys`）、历史面板（`HistoryPanel`）、设置窗口（`SettingsPanel`）、自动更新器（`Updater` / `UpdatePrompt`）与配置持久化（`NativeSettings` / `SettingsStore`） |
+| `Sources/SuperTools/` | 菜单栏宿主（`SuperToolsApp`）、Carbon 全局热键（`GlobalHotKeys`）、历史面板（`HistoryPanel`）、设置窗口（`SettingsPanel`）、每日敲键统计（`KeystrokeStats` / `KeystrokeGridView`）、自动更新器（`Updater` / `UpdatePrompt`）与配置持久化（`NativeSettings` / `SettingsStore`） |
 | `Sources/SuperTools/ProtectionOverride/` | 隐藏 macOS 27.3「系统与 App 保护覆盖」胶囊与回退图标：总控（`ProtectionOverrideController`）、系统设置的备份 / 修改 / 恢复（`OverrideSettingsEditor`、`OverrideBackup`）、图标时机判断（`OverrideIconTracker` 纯状态机，`FallbackIconKeeper` 执行）、统一日志（`OverrideLogStream`）、文件授权（`OverrideFileAccess`） |
 | `THIRD_PARTY_NOTICES.md` | 改写自其他项目的代码及其许可声明，由打包脚本拷入 `.app` |
 | `Tests/SuperCaptureTests/` | 跨屏缩放合成、马赛克像素消除与八锚点几何单元测试 |
@@ -71,6 +71,11 @@
    - 只改自己的条目：`APIUsageLiveActivityHiddenClients` 只增删相关 App，`trackedApplications` 只改 `com.apple.accessibility.AXVisualSupportAgent` 的 `isAllowed`；读不到或格式不认识时**不得**写回。
    - 打开后对所有 App 隐藏，包括新出现的（用户 2026-12-25 决定，不做信任列表）；设置页必须写明新 App 拿到权限时也不会再显示胶囊。
    - 退出时停掉 `log` 子进程，并让图标条目停在「不允许」；退出**不**恢复原设置（自动更新会重启应用），只有关闭开关才恢复。启动时若开关已关而备份仍在，继续恢复。
+
+8. **敲键统计只读总数**：
+   - `KeystrokeCounter` 只调用 `CGEventSource.counterForEventType(.hidSystemState, .keyDown)`，**不得**改用事件 tap 或全局监听，不得读取或保存键码、时间明细、前台应用；不申请任何权限。必须用 `hidSystemState`，`combinedSessionState` 会把 `PasteSynthesizer` 等合成按键算进去。
+   - `keystrokeStatsEnabled` 默认 `false`，`--hosted` 下不启动；关闭状态下不得创建 `~/Library/Application Support/com.supertools.app/keystrokes.json`（目录 `0700`、文件 `0600`）。
+   - 计数随 WindowServer 重启归零。两次读数之差只有确定属于同一天时才计入；跨天且分不清的差值必须丢弃并把相关日期标为 `incomplete`，不得估算。没有记录的日期（无条目）与 0 次必须在界面上可区分。
 
 ## 验证
 

@@ -1,0 +1,273 @@
+import AppKit
+import Foundation
+import Testing
+@testable import SuperTools
+
+struct KeystrokeStatsTests {
+    private static func calendar(_ zone: String = "Asia/Shanghai") -> Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: zone)!
+        return calendar
+    }
+
+    private let calendar = KeystrokeStatsTests.calendar()
+    private let boot = KeystrokeStatsTests.date("2026-12-20T08:00:00+08:00")
+
+    private static func date(_ text: String) -> Date { ISO8601DateFormatter().date(from: text)! }
+
+    private func sample(_ reading: UInt32, _ text: String, start: Date? = nil) -> KeystrokeTally.Sample {
+        .init(reading: reading, date: Self.date(text), counterStart: start ?? boot)
+    }
+
+    /// Watching since an earlier day, so the days under test start out complete.
+    private func running(_ reading: UInt32, _ text: String) -> KeystrokeTally {
+        let start = sample(reading, text)
+        var tally = KeystrokeTally()
+        tally.checkpoint = .init(reading: reading, date: start.date,
+                                 day: KeystrokeTally.dayKey(start.date, calendar), counterStart: boot)
+        return tally
+    }
+
+    // MARK: - While running
+
+    @Test func countsFromTheMomentItIsSwitchedOn() {
+        var tally = KeystrokeTally()
+        tally.begin(sample(50_000, "2026-12-25T15:00:00+08:00"), calendar: calendar)
+        #expect(tally.days == ["2026-12-25": .init(count: 0, incomplete: true)])
+        tally.record(sample(50_120, "2026-12-25T15:01:00+08:00"), calendar: calendar)
+        tally.record(sample(50_150, "2026-12-25T15:02:00+08:00"), calendar: calendar)
+        #expect(tally.days == ["2026-12-25": .init(count: 150, incomplete: true)])
+    }
+
+    @Test func midnightReadingClosesTheOldDay() {
+        var tally = running(100, "2026-12-25T23:59:20+08:00")
+        tally.record(sample(140, "2026-12-26T00:00:01+08:00"), calendar: calendar)
+        tally.record(sample(145, "2026-12-26T00:01:01+08:00"), calendar: calendar)
+        #expect(tally.days == ["2026-12-25": .init(count: 40), "2026-12-26": .init(count: 5)])
+    }
+
+    @Test func sleepAcrossMidnightCountsTowardsTheMorning() {
+        var tally = running(100, "2026-12-25T23:00:00+08:00")
+        tally.record(sample(103, "2026-12-26T08:00:03+08:00"), calendar: calendar, slept: true)
+        #expect(tally.days == ["2026-12-26": .init(count: 3)])
+    }
+
+    @Test func longGapAcrossMidnightIsNotGuessed() {
+        var tally = running(100, "2026-12-25T20:00:00+08:00")
+        tally.record(sample(900, "2026-12-26T09:00:00+08:00"), calendar: calendar)
+        #expect(tally.days == ["2026-12-25": .init(count: 0, incomplete: true),
+                               "2026-12-26": .init(count: 0, incomplete: true)])
+        // Nothing typed in the gap means nothing is missing.
+        var idle = running(100, "2026-12-25T20:00:00+08:00")
+        idle.record(sample(100, "2026-12-26T09:00:00+08:00"), calendar: calendar)
+        #expect(idle.days == ["2026-12-26": .init()])
+    }
+
+    @Test func timeZoneChangeUsesTheNewLocalDay() {
+        var tally = running(100, "2026-12-26T00:30:00+08:00")
+        // Landed in London: the same minute is still the 25th there.
+        tally.record(sample(110, "2026-12-26T00:31:00+08:00"), calendar: Self.calendar("Europe/London"))
+        #expect(tally.days == ["2026-12-25": .init(count: 10)])
+    }
+
+    @Test func counterGoingBackwardsNeverSubtracts() {
+        var tally = running(9_000, "2026-12-25T10:00:00+08:00")
+        tally.record(sample(12, "2026-12-25T10:01:00+08:00"), calendar: calendar)
+        #expect(tally.days == ["2026-12-25": .init(count: 12, incomplete: true)])
+    }
+
+    @Test func anotherAccountsTypingIsSkipped() {
+        var tally = running(100, "2026-12-25T10:00:00+08:00")
+        tally.skip(to: sample(5_000, "2026-12-25T12:00:00+08:00"), calendar: calendar)
+        tally.record(sample(5_010, "2026-12-25T12:01:00+08:00"), calendar: calendar)
+        #expect(tally.days == ["2026-12-25": .init(count: 10)])
+    }
+
+    // MARK: - Relaunch and restart
+
+    @Test func relaunchOnTheSameDayPicksUpWhatWasTypedMeanwhile() {
+        var tally = running(100, "2026-12-25T10:00:00+08:00")
+        tally.begin(sample(400, "2026-12-25T14:00:00+08:00"), calendar: calendar)
+        #expect(tally.days == ["2026-12-25": .init(count: 300)])
+    }
+
+    @Test func relaunchOnALaterDayMarksBothEnds() {
+        var tally = running(100, "2026-12-23T10:00:00+08:00")
+        tally.begin(sample(400, "2026-12-25T14:00:00+08:00"), calendar: calendar)
+        // The 24th was not watched at all, so it has no entry rather than a zero.
+        #expect(tally.days == ["2026-12-23": .init(count: 0, incomplete: true),
+                               "2026-12-25": .init(count: 0, incomplete: true)])
+    }
+
+    @Test func restartInTheMorningCountsFromTheNewZero() {
+        let morning = Self.date("2026-12-25T09:00:00+08:00")
+        var clean = running(100, "2026-12-24T18:00:00+08:00")
+        clean.record(sample(110, "2026-12-24T18:00:30+08:00"), calendar: calendar, sessionEnded: true)
+        clean.begin(sample(20, "2026-12-25T09:01:00+08:00", start: morning), calendar: calendar)
+        #expect(clean.days == ["2026-12-24": .init(count: 10), "2026-12-25": .init(count: 20)])
+
+        // Quit or crashed earlier: the rest of that day may be missing. A reading
+        // above the old one must not be mistaken for the same counter.
+        var quit = running(100, "2026-12-24T12:00:00+08:00")
+        quit.begin(sample(150, "2026-12-25T09:01:00+08:00", start: morning), calendar: calendar)
+        #expect(quit.days == ["2026-12-24": .init(count: 0, incomplete: true), "2026-12-25": .init(count: 150)])
+    }
+
+    @Test func counterFromAnEarlierDayIsNotCreditedToToday() {
+        var tally = running(100, "2026-12-22T12:00:00+08:00")
+        tally.begin(sample(7_000, "2026-12-25T09:01:00+08:00", start: Self.date("2026-12-23T09:00:00+08:00")),
+                    calendar: calendar)
+        #expect(tally.days["2026-12-25"] == .init(count: 0, incomplete: true))
+    }
+
+    @Test func switchingOffForgetsTheReading() {
+        var tally = running(100, "2026-12-25T10:00:00+08:00")
+        tally.end(sample(130, "2026-12-25T10:00:40+08:00"), calendar: calendar)
+        #expect(tally.checkpoint == nil)
+        #expect(tally.days == ["2026-12-25": .init(count: 30, incomplete: true)])
+        tally.begin(sample(9_000, "2026-12-26T10:00:00+08:00"), calendar: calendar)
+        #expect(tally.days["2026-12-26"] == .init(count: 0, incomplete: true))
+    }
+
+    // MARK: - Grid
+
+    @Test func gridRunsSundayToTodayAndKeepsUnrecordedDaysApart() throws {
+        var tally = KeystrokeTally()
+        tally.days = ["2026-12-25": .init(count: 8_000), "2026-12-24": .init(count: 0),
+                      "2026-12-23": .init(count: 1, incomplete: true)]
+        let now = Self.date("2026-12-25T15:00:00+08:00") // a Friday
+        let grid = tally.grid(weeks: 26, today: now, calendar: calendar)
+        #expect(grid.count == 26)
+        #expect(grid.dropLast().allSatisfy { $0.count == 7 })
+        let week = try #require(grid.last)
+        #expect(week.count == 6)
+        #expect(calendar.component(.weekday, from: week[0].date) == 1)
+        #expect(week[5].level == 4)
+        #expect(week[4].day == .init() && week[4].level == 0)
+        #expect(week[3].level == 1)
+        #expect(week[2].day == nil)
+        #expect(KeystrokeTally.describe(week[5], calendar: calendar) == "2026年12月25日 周五：8,000 次")
+        #expect(KeystrokeTally.describe(week[3], calendar: calendar) == "2026年12月23日 周三：至少 1 次（有一段没记到）")
+        #expect(KeystrokeTally.describe(week[2], calendar: calendar) == "2026年12月22日 周二：没有记录")
+    }
+
+    @Test func levelsScaleWithTheBusiestDay() {
+        #expect([0, 1, 1_000, 1_001, 4_000].map { KeystrokeTally.level($0, busiest: 300) } == [0, 1, 1, 2, 4])
+        #expect([5_000, 5_001, 20_000].map { KeystrokeTally.level($0, busiest: 20_000) } == [1, 2, 4])
+    }
+
+    // MARK: - Storage and wiring
+
+    @Test func fileIsPrivateAndHoldsOnlyDailyTotals() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = KeystrokeStore(fileURL: directory.appendingPathComponent("keystrokes.json"))
+        #expect(store.load() == KeystrokeTally())
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+
+        var tally = running(100, "2026-12-25T10:00:00+08:00")
+        tally.record(sample(130, "2026-12-25T10:01:00+08:00"), calendar: calendar)
+        try store.save(tally)
+        #expect(store.load() == tally)
+        let mode = { (path: String) in
+            try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
+        }
+        #expect(try mode(directory.path) == 0o700)
+        #expect(try mode(store.fileURL.path) == 0o600)
+
+        try Data("not json".utf8).write(to: store.fileURL)
+        #expect(store.load() == KeystrokeTally())
+        #expect(try String(contentsOf: directory.appendingPathComponent("keystrokes.unreadable.json"), encoding: .utf8) == "not json")
+    }
+
+    @Test @MainActor func counterWritesNothingUntilSwitchedOnAndResumesAfterRelaunch() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = KeystrokeStore(fileURL: directory.appendingPathComponent("keystrokes.json"))
+        var reading: UInt32 = 700
+        let start = Date().addingTimeInterval(-3_600)
+        let read = { KeystrokeTally.Sample(reading: reading, date: Date(), counterStart: start) }
+
+        let first = KeystrokeCounter(store: store, read: read)
+        first.setEnabled(false)
+        #expect(first.current() == KeystrokeTally())
+        first.suspend()
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+
+        first.setEnabled(true)
+        reading += 25
+        #expect(first.current().days.values.reduce(0) { $0 + $1.count } == 25)
+        first.suspend()
+        reading += 5
+        let second = KeystrokeCounter(store: store, read: read)
+        second.setEnabled(true)
+        #expect(second.current().days.values.reduce(0) { $0 + $1.count } == 30)
+        second.setEnabled(false)
+        reading += 1_000
+        #expect(second.current().days.values.reduce(0) { $0 + $1.count } == 30)
+        #expect(store.load().checkpoint == nil)
+    }
+
+    @Test func settingDefaultsOffAndPersists() throws {
+        #expect(!NativeSettings().keystrokeStatsEnabled)
+        #expect(try !JSONDecoder().decode(NativeSettings.self, from: Data("{}".utf8)).keystrokeStatsEnabled)
+        let data = try JSONEncoder().encode(NativeSettings(keystrokeStatsEnabled: true))
+        #expect(try JSONDecoder().decode(NativeSettings.self, from: data).keystrokeStatsEnabled)
+    }
+
+    @Test @MainActor func menuShowsTodayOnlyWhileCounting() {
+        let delegate = CaptureAppDelegate()
+        let menu = delegate.makeStatusMenu(includeUpdates: true)
+        let before = menu.items.map(\.title)
+        delegate.refreshKeystrokeItem(menu, title: "今天敲键 1,234 次")
+        delegate.refreshKeystrokeItem(menu, title: "今天敲键 1,235 次")
+        #expect(menu.items.map(\.title) == Array(before[..<3]) + ["今天敲键 1,235 次"] + Array(before[3...]))
+        delegate.refreshKeystrokeItem(menu, title: nil)
+        #expect(menu.items.map(\.title) == before)
+    }
+
+    @Test @MainActor func settingsPageTogglesAndDrawsTheGrid() throws {
+        func find<T: NSView>(_ type: T.Type, in view: NSView, where match: (T) -> Bool = { _ in true }) -> T? {
+            if let hit = view as? T, match(hit) { return hit }
+            for subview in view.subviews {
+                if let hit = find(type, in: subview, where: match) { return hit }
+            }
+            return nil
+        }
+        let panel = SettingsPanel(settings: NativeSettings())
+        var applied: [Bool] = []
+        panel.onApply = { applied.append($0.keystrokeStatsEnabled) }
+        let calendar = KeystrokeCounter.calendar
+        var tally = KeystrokeTally()
+        tally.days[KeystrokeTally.dayKey(Date(), calendar)] = .init(count: 1_234, incomplete: true)
+        panel.keystrokeProvider = { tally }
+        panel.selectKeystrokesSection()
+
+        let root = try #require(panel.window?.contentView)
+        let toggle = try #require(find(NSSwitch.self, in: root) { $0.accessibilityIdentifier() == "keystrokes.switch" })
+        #expect(toggle.state == .off)
+        toggle.performClick(nil)
+        #expect(applied == [true])
+        #expect(find(NSTextField.self, in: root) { $0.stringValue == "今天敲键至少 1,234 次" } != nil)
+
+        let grid = try #require(find(KeystrokeGridView.self, in: root))
+        let row = calendar.component(.weekday, from: Date()) - 1
+        let today = NSPoint(x: 20 + 25 * 15 + 6, y: 17 + CGFloat(row) * 15 + 6)
+        #expect(grid.description(at: today)?.contains("至少 1,234 次") == true)
+        #expect(grid.description(at: NSPoint(x: 2, y: 2)) == nil)
+
+        let hosted = SettingsPanel(settings: NativeSettings(), isHosted: true)
+        #expect(find(KeystrokeGridView.self, in: try #require(hosted.window?.contentView)) == nil)
+    }
+
+    // MARK: - The real counter
+
+    /// Runs against the actual window server.
+    @Test func systemCounterOnlyGoesUp() {
+        let first = KeystrokeCounter.systemSample()
+        let second = KeystrokeCounter.systemSample()
+        #expect(second.reading >= first.reading)
+        #expect(first.counterStart == second.counterStart)
+        if let start = first.counterStart { #expect(start < Date()) }
+    }
+}

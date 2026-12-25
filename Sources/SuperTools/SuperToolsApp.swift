@@ -47,6 +47,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var history: HistoryPanel?
     var settingsPanel: SettingsPanel?
     private var updater: Updater?
+    private var keystrokes: KeystrokeCounter?
     private var protection: ProtectionOverrideController?
     private var updateItem: NSMenuItem?
     private let launchAtLogin = LaunchAtLoginController.live
@@ -224,6 +225,14 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             settingsPanel.storageProvider = { [weak store] in store?.storageUsage() }
             if !isHosted {
+                let keystrokes = KeystrokeCounter(store: try KeystrokeStore())
+                keystrokes.onChange = { [weak self] in
+                    guard let panel = self?.settingsPanel, panel.window?.isVisible == true else { return }
+                    panel.refreshKeystrokes()
+                }
+                settingsPanel.keystrokeProvider = { [weak keystrokes] in keystrokes?.current() ?? KeystrokeTally() }
+                self.keystrokes = keystrokes
+                keystrokes.setEnabled(settings.keystrokeStatsEnabled)
                 let protection = try ProtectionOverrideController()
                 protection.onChange = { [weak self] state in self?.settingsPanel?.protectionState = state }
                 settingsPanel.protectionState = protection.state
@@ -368,6 +377,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         history?.textKey = settings.textKey
         refreshMenuKeyTap()
         try settingsStore?.save(settings)
+        keystrokes?.setEnabled(settings.keystrokeStatsEnabled)
         protection?.setEnabled(settings.hideProtectionOverride)
         // Turning auto-paste on is the moment to ask: the user just expressed intent,
         // and the prompt is what puts the app into the Accessibility list at all.
@@ -526,6 +536,8 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         refreshStatusMenu(menu, settings: settings, hasScreenAccess: CGPreflightScreenCaptureAccess())
+        let counter = keystrokes.flatMap { $0.isRunning ? $0 : nil }
+        refreshKeystrokeItem(menu, title: counter?.current().todayText(Date(), calendar: KeystrokeCounter.calendar))
         refreshMenuKeyTap()
     }
 
@@ -550,6 +562,22 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let item = menu.items.first { $0.action == selector }
             item?.keyEquivalent = shortcut.keyEquivalent
             item?.keyEquivalentModifierMask = shortcut.menuModifiers
+        }
+    }
+
+    /// Today's total, above the preferences item; gone while counting is off.
+    func refreshKeystrokeItem(_ menu: NSMenu, title: String?) {
+        let selector = #selector(showKeystrokes)
+        let existing = menu.items.first { $0.action == selector }
+        guard let title else {
+            if let existing { menu.removeItem(existing) }
+            return
+        }
+        if let existing {
+            existing.title = title
+        } else {
+            let index = menu.items.firstIndex { $0.action == #selector(showSettings) } ?? menu.items.count
+            menu.insertItem(action(title, selector), at: index)
         }
     }
 
@@ -709,6 +737,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func showSettings() {
         overlay?.cancel()
         settingsPanel?.present(with: settings)
+    }
+
+    @objc private func showKeystrokes() {
+        settingsPanel?.selectKeystrokesSection()
+        showSettings()
     }
 
     func applyUpdateState(_ state: UpdateState) {
@@ -949,6 +982,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         keys.stop()
         menuKeyTap.update(enabled: false, shortcut: settings.captureShortcut)
         updater?.stop()
+        keystrokes?.suspend()
         protection?.stopForTermination()
         history?.close()
         settingsPanel?.close()
