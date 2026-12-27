@@ -1072,8 +1072,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         figures.spacing = 12
         for row in tiles { row.widthAnchor.constraint(equalTo: figures.widthAnchor).isActive = true }
         return [figures, buildKeystrokeGraph(), footnoteLabel(
-            "只读 macOS 自带的按键总数，不知道也不记录按了哪些键，无需授权；每天只存一个数字，不离开这台 Mac。"
-                + "按住不放的连发、单独按 ⌘ ⇧ ⌥ ⌃，以及音量和亮度键不算。")]
+            "每按下一个键算一次，⌘ ⇧ ⌥ ⌃、音量和亮度键也算，按住不放只算一次。"
+                + "不知道你打了什么字，无需授权；每天只存一个数字，不离开这台 Mac。")]
     }
 
     private func buildKeystrokeGraph() -> NSView {

@@ -73,8 +73,8 @@
    - 打开后对所有 App 隐藏，包括新出现的（用户 2026-12-25 决定，不做信任列表）；设置页必须写明新 App 拿到权限时也不会再显示胶囊。
    - 退出时停掉 `log` 子进程，并让图标条目停在「不允许」；退出**不**恢复原设置（自动更新会重启应用），只有关闭开关才恢复。启动时若开关已关而备份仍在，继续恢复。
 
-8. **敲键统计只读总数**：
-   - `KeystrokeCounter` 只调用 `CGEventSource.counterForEventType(.hidSystemState, .keyDown)`，**不得**改用事件 tap 或全局监听，不得读取或保存键码、时间明细、前台应用；不申请任何权限。必须用 `hidSystemState`，`combinedSessionState` 会把 `PasteSynthesizer` 等合成按键算进去。
+8. **敲键统计只存总数，不看打了什么字**：
+   - 所有按下的键都算一次，连发不算（用户 2026-12-28 决定）。普通按键只用 `CGEventSource.counterForEventType(.hidSystemState, .keyDown)` 的总数；总数里没有的修饰键与音量 / 亮度 / 播放键由 `ModifierKeyMonitor` 用全局监听补上，**只能**监听 `flagsChanged` 与 `systemDefined`，**不得**监听 `keyDown` / `keyUp` 或使用事件 tap，不得保存键码、时间明细、前台应用；不申请任何权限。必须用 `hidSystemState`，`combinedSessionState` 会把 `PasteSynthesizer` 等合成按键算进去。
    - `keystrokeStatsEnabled` 默认 `false`，`--hosted` 下不启动；关闭状态下不得创建 `~/Library/Application Support/com.supertools.app/keystrokes.json`（目录 `0700`、文件 `0600`）。
    - 计数随 WindowServer 重启归零。两次读数之差只有确定属于同一天时才计入；跨天且分不清的差值直接丢弃，不得估算，也**不**记录或标注哪天没记全（用户 2026-12-28 决定）。没有记录的日期（无条目）与 0 次必须在界面上可区分。
 
