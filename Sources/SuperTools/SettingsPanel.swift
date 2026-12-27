@@ -454,6 +454,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private let persistenceSwitch = NSSwitch()
     private let keystrokeSwitch = NSSwitch()
     private let keystrokeStateLabel = NSTextField(labelWithString: "")
+    private lazy var keystrokeScroll = KeystrokeGridScrollView(grid: keystrokeGrid)
     private let keystrokeTotalLabel = NSTextField(labelWithString: "")
     private let todayTile = MetricTile(symbol: "keyboard", name: "今天")
     private let weekTile = MetricTile(symbol: "calendar", name: "近 7 天")
@@ -544,11 +545,9 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private static let pageInset: CGFloat = 28
     private static let keystrokeInset: CGFloat = 16
 
-    /// A year of squares needs more room than the other pages.
+    /// The figures and the graph need more height than the other pages.
     private static func contentSize(for section: Section) -> NSSize {
-        guard section == .keystrokes else { return NSSize(width: 680, height: 470) }
-        return NSSize(width: sidebarWidth + 2 * (pageInset + keystrokeInset) + KeystrokeGridView.size.width,
-                      height: 610)
+        NSSize(width: 680, height: section == .keystrokes ? 650 : 470)
     }
 
     /// Resizes around the top-left corner, so the sidebar stays under the pointer,
@@ -1090,21 +1089,20 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         container.fill = Self.card
         container.stroke = Self.hairline
         container.corner = 10
-        for view in [title, subtitle, keystrokeGrid, keystrokeTotalLabel, legend] {
+        for view in [title, subtitle, keystrokeScroll, keystrokeTotalLabel, legend] {
             view.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(view)
         }
-        // Nothing ties the grid to the trailing edge: hidden pages take part in
-        // layout too, and its width would stretch the window on every page.
         let inset = Self.keystrokeInset
         NSLayoutConstraint.activate([
             title.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
             title.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: inset),
             subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 3),
             subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            keystrokeGrid.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 12),
-            keystrokeGrid.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            keystrokeTotalLabel.topAnchor.constraint(equalTo: keystrokeGrid.bottomAnchor, constant: 12),
+            keystrokeScroll.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 12),
+            keystrokeScroll.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            keystrokeScroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -inset),
+            keystrokeTotalLabel.topAnchor.constraint(equalTo: keystrokeScroll.bottomAnchor, constant: 6),
             keystrokeTotalLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             keystrokeTotalLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -14),
             legend.centerYAnchor.constraint(equalTo: keystrokeTotalLabel.centerYAnchor),
@@ -1211,7 +1209,10 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         for (key, row) in sectionRows { row.setSelected(key == section) }
         fitWindow(to: section)
         if section == .clipboard { refreshStorage() }
-        if section == .keystrokes { refreshKeystrokes() }
+        if section == .keystrokes {
+            refreshKeystrokes()
+            if changed { keystrokeScroll.showLatest() }
+        }
         if section == .permissions { refreshPermissions() }
         if changed, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let fade = CABasicAnimation(keyPath: "opacity")
@@ -1241,6 +1242,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         refreshUI()
         NSApp.activate(ignoringOtherApps: true)
         if window?.isVisible != true {
+            if currentSection == .keystrokes { keystrokeScroll.showLatest() }
             window?.center()
         }
         window?.makeKeyAndOrderFront(nil)
@@ -1302,7 +1304,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         show(summary.lastMonth, in: monthTile)
         averageTile.show(summary.average.map(number), note: "过去一年，不含今天")
         busiestTile.show(summary.busiest?.day.map { number($0.count) },
-                         note: summary.busiest.map { KeystrokeTally.dateText($0.date, calendar: calendar) } ?? "过去一年")
+                         note: summary.busiest.map { KeystrokeTally.shortDateText($0.date, calendar: calendar) } ?? "过去一年")
         streakTile.show("\(summary.streak) 天", note: "过去一年最长 \(summary.longestStreak) 天")
         keystrokeTotalLabel.stringValue = "\(number(summary.year.count)) 次（过去一年）"
     }
