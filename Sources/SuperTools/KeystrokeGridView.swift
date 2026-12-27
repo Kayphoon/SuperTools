@@ -119,14 +119,14 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
     }
 }
 
-/// 没有记录 □ · 少 ▢▢▢▢▢ 多
+/// 少 ▢▢▢▢▢ 多
+///
+/// Days nobody counted are left out: their outline and tooltip explain themselves.
 final class KeystrokeLegendView: NSView {
     private let emptyFill: NSColor
-    private let outline: NSColor
 
-    init(emptyFill: NSColor, outline: NSColor) {
+    init(emptyFill: NSColor) {
         self.emptyFill = emptyFill
-        self.outline = outline
         super.init(frame: .zero)
         setAccessibilityElement(false)
     }
@@ -134,7 +134,7 @@ final class KeystrokeLegendView: NSView {
     required init?(coder: NSCoder) { nil }
 
     override var isFlipped: Bool { true }
-    override var intrinsicContentSize: NSSize { NSSize(width: 300, height: 14) }
+    override var intrinsicContentSize: NSSize { NSSize(width: 110, height: 14) }
 
     override func draw(_ dirtyRect: NSRect) {
         let text: [NSAttributedString.Key: Any] = [
@@ -149,19 +149,15 @@ final class KeystrokeLegendView: NSView {
             (string as NSString).draw(at: NSPoint(x: x, y: (14 - size.height) / 2), withAttributes: text)
             x -= 4
         }
-        func square(_ day: KeystrokeTally.Day?, _ level: Int) {
+        word("多")
+        for level in (0...4).reversed() {
             x -= KeystrokeGridView.cell
-            KeystrokeGridView.drawSquare(at: NSPoint(x: x, y: 2), cell: .init(date: .distantPast, day: day, level: level),
-                                         emptyFill: emptyFill, outline: outline)
+            KeystrokeGridView.drawSquare(at: NSPoint(x: x, y: 2),
+                                         cell: .init(date: .distantPast, day: .init(count: level), level: level),
+                                         emptyFill: emptyFill, outline: .clear)
             x -= KeystrokeGridView.pitch - KeystrokeGridView.cell
         }
-        word("多")
-        for level in (0...4).reversed() { square(.init(count: level), level) }
         x -= 2
         word("少")
-        x -= 10
-        word("没有记录")
-        x -= 1
-        square(nil, 0)
     }
 }

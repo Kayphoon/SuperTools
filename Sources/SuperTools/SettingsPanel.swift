@@ -1084,7 +1084,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         subtitle.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         subtitle.textColor = .secondaryLabelColor
         keystrokeTotalLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        let legend = KeystrokeLegendView(emptyFill: Self.keycap, outline: Self.hairline)
+        let legend = KeystrokeLegendView(emptyFill: Self.keycap)
 
         let container = PaperView()
         container.fill = Self.card
