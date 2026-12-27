@@ -7,13 +7,10 @@ import SuperCapture
 /// The system only offers "key presses since the window server started", so a day's
 /// number is the sum of differences between readings. Whenever a difference cannot
 /// be pinned to one calendar day (SuperTools was not running across midnight), it is
-/// left out and the days it may belong to are marked `incomplete` instead of being
-/// shown as exact.
+/// left out rather than guessed.
 struct KeystrokeTally: Codable, Equatable {
     struct Day: Codable, Equatable {
         var count = 0
-        /// Some presses on this day are known to be, or may be, missing.
-        var incomplete = false
     }
 
     /// The last reading that has been accounted for. Kept on disk so a relaunch
@@ -24,9 +21,6 @@ struct KeystrokeTally: Codable, Equatable {
         var day: String
         /// When the counter behind `reading` started from zero.
         var counterStart: Date?
-        /// Written while the user was logging out or shutting down, so nothing
-        /// was typed between this reading and the end of that counter.
-        var sessionEnded = false
     }
 
     struct Sample {
@@ -54,57 +48,35 @@ struct KeystrokeTally: Codable, Equatable {
     mutating func begin(_ sample: Sample, calendar: Calendar) {
         let today = Self.dayKey(sample.date, calendar)
         defer { setCheckpoint(sample, day: today) }
-        guard let last = checkpoint else {
-            // Switched on part-way through the day. What the counter already
-            // holds is from before that and is none of our business.
-            markIncomplete(today)
-            return
-        }
+        // Just switched on: what the counter already holds is from before that
+        // and is none of our business.
+        guard let last = checkpoint else { return }
         if let before = last.counterStart, let now = sample.counterStart,
            abs(before.timeIntervalSince(now)) < 1, sample.reading >= last.reading {
             // Same counter: the difference is exactly what was typed while away.
-            let missed = Int(sample.reading - last.reading)
-            if last.day == today {
-                add(missed, to: today)
-            } else if missed > 0 {
-                markIncomplete(last.day)
-                markIncomplete(today)
-            }
+            if last.day == today { add(Int(sample.reading - last.reading), to: today) }
             return
         }
         // The Mac restarted or the user logged in again, so the counter is new.
-        if !last.sessionEnded { markIncomplete(last.day) }
         if let start = sample.counterStart, start > last.date, Self.dayKey(start, calendar) == today {
             add(Int(sample.reading), to: today)
-        } else if sample.reading > 0 {
-            markIncomplete(today)
         }
     }
 
     /// A reading while SuperTools keeps running. `slept` says the Mac was asleep
     /// since the last one, so whatever was typed was typed after it woke up.
-    mutating func record(_ sample: Sample, calendar: Calendar, slept: Bool = false, sessionEnded: Bool = false) {
+    mutating func record(_ sample: Sample, calendar: Calendar, slept: Bool = false) {
         guard let last = checkpoint else { return }
         let today = Self.dayKey(sample.date, calendar)
-        defer { setCheckpoint(sample, day: today, sessionEnded: sessionEnded) }
-        let typed: Int
-        if sample.reading >= last.reading {
-            typed = Int(sample.reading - last.reading)
-        } else {
-            // Not expected while the app lives, but a counter that went back has
-            // restarted: its value is new, and the tail of the old one is gone.
-            typed = Int(sample.reading)
-            markIncomplete(last.day)
-        }
+        defer { setCheckpoint(sample, day: today) }
+        // Not expected while the app lives, but a counter that went back has
+        // restarted, so its whole value is new.
+        let typed = Int(sample.reading >= last.reading ? sample.reading - last.reading : sample.reading)
         guard typed > 0, last.day != today, !slept else {
             add(typed, to: today)
             return
         }
-        guard abs(sample.date.timeIntervalSince(last.date)) <= Self.shortGap else {
-            markIncomplete(last.day)
-            markIncomplete(today)
-            return
-        }
+        guard abs(sample.date.timeIntervalSince(last.date)) <= Self.shortGap else { return }
         let midnight = calendar.startOfDay(for: sample.date)
         let beforeMidnight = midnight.timeIntervalSince(last.date)
         let afterMidnight = sample.date.timeIntervalSince(midnight)
@@ -123,20 +95,18 @@ struct KeystrokeTally: Codable, Equatable {
     mutating func end(_ sample: Sample, calendar: Calendar) {
         guard checkpoint != nil else { return }
         record(sample, calendar: calendar)
-        markIncomplete(Self.dayKey(sample.date, calendar))
         checkpoint = nil
     }
 
-    private mutating func setCheckpoint(_ sample: Sample, day: String, sessionEnded: Bool = false) {
+    private mutating func setCheckpoint(_ sample: Sample, day: String) {
         // A day the app was watching is on record even when nothing was typed;
         // that is what tells it apart from a day nobody counted.
         add(0, to: day)
         checkpoint = Checkpoint(reading: sample.reading, date: sample.date, day: day,
-                                counterStart: sample.counterStart, sessionEnded: sessionEnded)
+                                counterStart: sample.counterStart)
     }
 
     private mutating func add(_ count: Int, to day: String) { days[day, default: Day()].count += count }
-    private mutating func markIncomplete(_ day: String) { days[day, default: Day()].incomplete = true }
 
     // MARK: - Contribution grid
 
@@ -183,14 +153,11 @@ struct KeystrokeTally: Codable, Equatable {
         return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
     }
 
-    /// "1,234 次", or "至少 1,234 次" when presses are missing.
-    static func countText(_ day: Day) -> String {
-        "\(day.incomplete ? "至少 " : "")\(number(day.count)) 次"
-    }
+    static func countText(_ day: Day) -> String { "\(number(day.count)) 次" }
 
     func todayText(_ now: Date, calendar: Calendar) -> String {
         guard let day = days[Self.dayKey(now, calendar)] else { return "今天没有记录" }
-        return "今天敲键\(day.incomplete ? "" : " ")\(Self.countText(day))"
+        return "今天敲键 \(Self.countText(day))"
     }
 
     static func describe(_ cell: Cell, calendar: Calendar) -> String {
@@ -198,7 +165,7 @@ struct KeystrokeTally: Codable, Equatable {
         let weekday = ["日", "一", "二", "三", "四", "五", "六"][(parts.weekday ?? 1) - 1]
         let date = "\(parts.year ?? 0)年\(parts.month ?? 0)月\(parts.day ?? 0)日 周\(weekday)"
         guard let day = cell.day else { return "\(date)：没有记录" }
-        return "\(date)：\(countText(day))\(day.incomplete ? "（有一段没记到）" : "")"
+        return "\(date)：\(countText(day))"
     }
 }
 
@@ -249,9 +216,6 @@ struct KeystrokeStore {
 @MainActor
 final class KeystrokeCounter {
     private static let interval: TimeInterval = 60
-    /// How long after "about to log out" the session is still taken to be ending.
-    /// The user can cancel, and then typing goes on.
-    private static let sessionEndWindow: TimeInterval = 300
 
     private let store: KeystrokeStore
     private let read: () -> KeystrokeTally.Sample
@@ -260,7 +224,6 @@ final class KeystrokeCounter {
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var slept = false
     private var switchedOut = false
-    private var sessionEndAnnounced: Date?
     private(set) var isRunning = false
 
     /// Called after each timed reading so an open window can follow along.
@@ -325,12 +288,10 @@ final class KeystrokeCounter {
         if switchedOut {
             tally.skip(to: now, calendar: Self.calendar)
         } else {
-            let ending = sessionEndAnnounced.map { abs(now.date.timeIntervalSince($0)) < Self.sessionEndWindow } ?? false
-            tally.record(now, calendar: Self.calendar, slept: slept, sessionEnded: ending)
+            tally.record(now, calendar: Self.calendar, slept: slept)
         }
         // An idle minute only moves the checkpoint's time; not worth a write.
-        if tally.days != before.days || tally.checkpoint?.reading != before.checkpoint?.reading
-            || tally.checkpoint?.sessionEnded != before.checkpoint?.sessionEnded {
+        if tally.days != before.days || tally.checkpoint?.reading != before.checkpoint?.reading {
             save()
         }
     }
@@ -349,7 +310,7 @@ final class KeystrokeCounter {
         // Fast user switching: the hardware total also covers the other account.
         on(workspace, NSWorkspace.sessionDidResignActiveNotification) { $0.sample(); $0.switchedOut = true }
         on(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.sample(); $0.switchedOut = false }
-        on(workspace, NSWorkspace.willPowerOffNotification) { $0.sessionEndAnnounced = Date(); $0.sample() }
+        on(workspace, NSWorkspace.willPowerOffNotification) { $0.sample() }
         on(.default, .NSCalendarDayChanged) { $0.tick() }
         on(.default, .NSSystemTimeZoneDidChange) { $0.tick() }
     }
@@ -369,7 +330,6 @@ final class KeystrokeCounter {
         observers = []
         slept = false
         switchedOut = false
-        sessionEndAnnounced = nil
         isRunning = false
     }
 

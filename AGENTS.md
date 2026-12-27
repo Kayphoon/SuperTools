@@ -75,7 +75,7 @@
 8. **敲键统计只读总数**：
    - `KeystrokeCounter` 只调用 `CGEventSource.counterForEventType(.hidSystemState, .keyDown)`，**不得**改用事件 tap 或全局监听，不得读取或保存键码、时间明细、前台应用；不申请任何权限。必须用 `hidSystemState`，`combinedSessionState` 会把 `PasteSynthesizer` 等合成按键算进去。
    - `keystrokeStatsEnabled` 默认 `false`，`--hosted` 下不启动；关闭状态下不得创建 `~/Library/Application Support/com.supertools.app/keystrokes.json`（目录 `0700`、文件 `0600`）。
-   - 计数随 WindowServer 重启归零。两次读数之差只有确定属于同一天时才计入；跨天且分不清的差值必须丢弃并把相关日期标为 `incomplete`，不得估算。没有记录的日期（无条目）与 0 次必须在界面上可区分。
+   - 计数随 WindowServer 重启归零。两次读数之差只有确定属于同一天时才计入；跨天且分不清的差值直接丢弃，不得估算，也**不**记录或标注哪天没记全（用户 2026-12-28 决定）。没有记录的日期（无条目）与 0 次必须在界面上可区分。
 
 ## 验证
 

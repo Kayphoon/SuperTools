@@ -3,8 +3,8 @@ import AppKit
 /// A graph after GitHub's contribution graph: one square per day, weeks as columns
 /// from Sunday down to Saturday, darker for more.
 ///
-/// Three things must not be mixed up: a day nobody counted (outline only), a day
-/// with no typing (plain square) and a day that is partly missing (a dot).
+/// Two things must not be mixed up: a day nobody counted (outline only) and a day
+/// with no typing (plain square).
 final class KeystrokeGridView: NSView, NSViewToolTipOwner {
     /// Half a year is what fits the settings page at a square size that is still
     /// easy to point at.
@@ -96,7 +96,7 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
 
     static func drawSquare(at origin: NSPoint, cell day: KeystrokeTally.Cell, emptyFill: NSColor, outline: NSColor) {
         let rect = NSRect(origin: origin, size: NSSize(width: cell, height: cell))
-        guard let record = day.day else {
+        guard day.day != nil else {
             let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 2, yRadius: 2)
             outline.setStroke()
             path.stroke()
@@ -104,14 +104,6 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
         }
         (day.level == 0 ? emptyFill : levels[day.level - 1]).setFill()
         NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
-        if record.incomplete {
-            let dot = NSRect(x: rect.midX - 2, y: rect.midY - 2, width: 4, height: 4)
-            // A light ring keeps the dot visible on the darkest squares.
-            NSColor.white.withAlphaComponent(0.9).setFill()
-            NSBezierPath(ovalIn: dot.insetBy(dx: -1, dy: -1)).fill()
-            NSColor.black.withAlphaComponent(0.75).setFill()
-            NSBezierPath(ovalIn: dot).fill()
-        }
     }
 
     /// GitHub's greens; on dark backgrounds the busiest day is the brightest.
@@ -125,7 +117,7 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
     }
 }
 
-/// 没有记录 □ · 没记全 ⊡ · 少 ▢▢▢▢▢ 多
+/// 没有记录 □ · 少 ▢▢▢▢▢ 多
 final class KeystrokeLegendView: NSView {
     private let emptyFill: NSColor
     private let outline: NSColor
@@ -164,9 +156,6 @@ final class KeystrokeLegendView: NSView {
         word("多")
         for level in (0...4).reversed() { square(.init(count: level), level) }
         word("少")
-        x -= 10
-        word("没记全")
-        square(.init(count: 1, incomplete: true), 1)
         x -= 10
         word("没有记录")
         square(nil, 0)
