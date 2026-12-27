@@ -1,4 +1,5 @@
 import AppKit
+import SuperCapture
 
 /// Tells presses apart from releases and auto-repeat for the keys that the system's
 /// key-down total leaves out: modifiers, Caps Lock, and the volume, brightness and
