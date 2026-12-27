@@ -547,7 +547,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
 
     /// The figures and the graph need more height than the other pages.
     private static func contentSize(for section: Section) -> NSSize {
-        NSSize(width: 680, height: section == .keystrokes ? 650 : 470)
+        NSSize(width: 680, height: section == .keystrokes ? 640 : 470)
     }
 
     /// Resizes around the top-left corner, so the sidebar stays under the pointer,
@@ -1102,7 +1102,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             keystrokeScroll.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 12),
             keystrokeScroll.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             keystrokeScroll.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -inset),
-            keystrokeTotalLabel.topAnchor.constraint(equalTo: keystrokeScroll.bottomAnchor, constant: 6),
+            keystrokeTotalLabel.topAnchor.constraint(equalTo: keystrokeScroll.bottomAnchor, constant: 12),
             keystrokeTotalLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             keystrokeTotalLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -14),
             legend.centerYAnchor.constraint(equalTo: keystrokeTotalLabel.centerYAnchor),

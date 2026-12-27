@@ -117,21 +117,20 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
 }
 
 /// Shows the latest weeks; the rest of the year is a sideways swipe away.
+///
+/// No scroller: with "always show scroll bars" macOS turns it into a permanent bar
+/// that covers the last row. The column cut off at the edge says there is more.
 final class KeystrokeGridScrollView: NSScrollView {
-    /// Room under the squares for the overlay scroller.
-    private static let scrollerRoom: CGFloat = 8
-
     init(grid: KeystrokeGridView) {
         super.init(frame: .zero)
         drawsBackground = false
         borderType = .noBorder
-        scrollerStyle = .overlay
-        hasHorizontalScroller = true
-        autohidesScrollers = true
+        hasHorizontalScroller = false
+        hasVerticalScroller = false
         horizontalScrollElasticity = .allowed
         verticalScrollElasticity = .none
         documentView = grid
-        heightAnchor.constraint(equalToConstant: KeystrokeGridView.size.height + Self.scrollerRoom).isActive = true
+        heightAnchor.constraint(equalToConstant: KeystrokeGridView.size.height).isActive = true
     }
 
     required init?(coder: NSCoder) { nil }
@@ -154,7 +153,6 @@ final class KeystrokeGridScrollView: NSScrollView {
         let x = contentView.bounds.minX - event.scrollingDeltaY * KeystrokeGridView.pitch
         contentView.scroll(to: NSPoint(x: min(max(0, x), end), y: 0))
         reflectScrolledClipView(contentView)
-        flashScrollers()
     }
 }
 
