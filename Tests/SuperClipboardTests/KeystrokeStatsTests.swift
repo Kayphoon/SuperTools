@@ -258,53 +258,44 @@ struct KeystrokeStatsTests {
 
     // MARK: - Modifier and media keys
 
-    @Test func modifierCountsOnPressNotRelease() {
+    /// Which of the events, a moment apart, count as a press.
+    private func presses(_ events: [(key: UInt16, flags: NSEvent.ModifierFlags)]) -> [Bool] {
         var keys = ModifierKeyPresses()
-        #expect(keys.flagsChanged(key: 55, flags: .command, timestamp: 1))
-        #expect(!keys.flagsChanged(key: 55, flags: [], timestamp: 2))
-        #expect(keys.flagsChanged(key: 63, flags: .function, timestamp: 3))
-        #expect(!keys.flagsChanged(key: 63, flags: [], timestamp: 4))
+        return events.enumerated().map { index, event in
+            keys.flagsChanged(key: event.key, flags: event.flags, timestamp: Double(index))
+        }
+    }
+
+    @Test func modifierCountsOnPressNotRelease() {
+        #expect(presses([(55, .command), (55, []), (63, .function), (63, [])]) == [true, false, true, false])
     }
 
     @Test func bothSidesOfAModifierCountSeparately() {
-        var keys = ModifierKeyPresses()
-        #expect(keys.flagsChanged(key: 56, flags: .shift, timestamp: 1))
-        #expect(keys.flagsChanged(key: 60, flags: .shift, timestamp: 2))
-        #expect(!keys.flagsChanged(key: 56, flags: .shift, timestamp: 3))
-        #expect(keys.flagsChanged(key: 56, flags: .shift, timestamp: 4))
-        #expect(!keys.flagsChanged(key: 56, flags: .shift, timestamp: 5))
-        #expect(!keys.flagsChanged(key: 60, flags: [], timestamp: 6))
+        #expect(presses([(56, .shift), (60, .shift), (56, .shift), (56, .shift), (56, .shift), (60, [])])
+            == [true, true, false, true, false, false])
     }
 
     @Test func modifierSeenByBothMonitorsCountsOnce() {
         var keys = ModifierKeyPresses()
-        #expect(keys.flagsChanged(key: 55, flags: .command, timestamp: 1))
-        #expect(!keys.flagsChanged(key: 55, flags: .command, timestamp: 1))
-        #expect(!keys.flagsChanged(key: 55, flags: [], timestamp: 2))
+        let counted = [1.0, 1.0, 2.0].map { time in
+            keys.flagsChanged(key: 55, flags: time == 1 ? .command : [], timestamp: time)
+        }
+        #expect(counted == [true, false, false])
     }
 
     @Test func missedReleaseDoesNotSwallowTheNextPress() {
-        var keys = ModifierKeyPresses()
-        #expect(keys.flagsChanged(key: 55, flags: .command, timestamp: 1))
-        #expect(keys.flagsChanged(key: 56, flags: .shift, timestamp: 2))
-        #expect(keys.flagsChanged(key: 55, flags: [.command, .shift], timestamp: 3))
+        #expect(presses([(55, .command), (56, .shift), (55, [.command, .shift])]) == [true, true, true])
     }
 
     @Test func capsLockCountsOncePerPress() {
-        var keys = ModifierKeyPresses(capsLockOn: false)
-        #expect(keys.flagsChanged(key: 57, flags: .capsLock, timestamp: 1))
-        #expect(!keys.flagsChanged(key: 57, flags: .capsLock, timestamp: 2))
-        #expect(keys.flagsChanged(key: 57, flags: [], timestamp: 3))
-        #expect(!keys.flagsChanged(key: 57, flags: [], timestamp: 4))
+        #expect(presses([(57, .capsLock), (57, .capsLock), (57, []), (57, [])]) == [true, false, true, false])
     }
 
     @Test func heldVolumeKeyCountsOnce() {
         var keys = ModifierKeyPresses()
-        #expect(keys.mediaKey(data1: 0x0000_0A00))
-        #expect(!keys.mediaKey(data1: 0x0000_0A01))
-        #expect(!keys.mediaKey(data1: 0x0000_0B00))
-        #expect(keys.mediaKey(data1: 0x0000_0A00))
-        #expect(keys.mediaKey(data1: 0x0002_0A00))
+        // Volume up pressed, repeated, released, pressed again; then brightness up.
+        let counted = [0x0A00, 0x0A01, 0x0B00, 0x0A00, 0x2_0A00].map { keys.mediaKey(data1: $0) }
+        #expect(counted == [true, false, false, true, true])
     }
 
     @Test func settingDefaultsOffAndPersists() throws {
