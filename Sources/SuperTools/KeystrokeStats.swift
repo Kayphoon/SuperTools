@@ -84,6 +84,12 @@ struct KeystrokeTally: Codable, Equatable {
         add(typed, to: beforeMidnight > 0 && beforeMidnight >= afterMidnight ? last.day : today)
     }
 
+    /// One press seen as it happened, of a key the system total leaves out.
+    mutating func press(at date: Date, calendar: Calendar) {
+        guard checkpoint != nil else { return }
+        add(1, to: Self.dayKey(date, calendar))
+    }
+
     /// Move past presses that are not the user's, made while another account was
     /// using the Mac.
     mutating func skip(to sample: Sample, calendar: Calendar) {
@@ -266,11 +272,12 @@ struct KeystrokeStore {
 
 /// Reads the system's key-press total once a minute while the switch is on.
 ///
-/// It never sees a key: no event tap, no global monitor, no permission. The system
+/// That total never says which key it was and needs no permission. The system
 /// counts key-down events at the hardware level, so the Command+V that
 /// `PasteSynthesizer` posts to the session is not in the total (software that posts
-/// at `cghidEventTap` is). Auto-repeat, bare modifier keys and the
-/// volume/brightness keys are not in it either.
+/// at `cghidEventTap` is). Auto-repeat is not in it either, and neither are modifiers
+/// and the volume/brightness keys: `ModifierKeyMonitor` adds those as they are
+/// pressed, so only while SuperTools is running.
 @MainActor
 final class KeystrokeCounter {
     private static let interval: TimeInterval = 60
@@ -282,6 +289,9 @@ final class KeystrokeCounter {
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var slept = false
     private var switchedOut = false
+    /// Presses added since the last save.
+    private var unsaved = false
+    private let modifierKeys = ModifierKeyMonitor()
     private(set) var isRunning = false
 
     /// Called after each timed reading so an open window can follow along.
@@ -307,6 +317,7 @@ final class KeystrokeCounter {
             tally.begin(read(), calendar: Self.calendar)
             save()
             observe()
+            modifierKeys.start { [weak self] in self?.countPress() }
             let timer = Timer(timeInterval: Self.interval, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.tick() }
             }
@@ -340,6 +351,13 @@ final class KeystrokeCounter {
         onChange?()
     }
 
+    /// A modifier or media key went down. Written to disk with the next reading.
+    func countPress(at date: Date = Date()) {
+        guard isRunning, !switchedOut else { return }
+        tally.press(at: date, calendar: Self.calendar)
+        unsaved = true
+    }
+
     private func sample() {
         let before = tally
         let now = read()
@@ -349,13 +367,16 @@ final class KeystrokeCounter {
             tally.record(now, calendar: Self.calendar, slept: slept)
         }
         // An idle minute only moves the checkpoint's time; not worth a write.
-        if tally.days != before.days || tally.checkpoint?.reading != before.checkpoint?.reading {
+        if unsaved || tally.days != before.days || tally.checkpoint?.reading != before.checkpoint?.reading {
             save()
         }
     }
 
     private func save() {
-        do { try store.save(tally) }
+        do {
+            try store.save(tally)
+            unsaved = false
+        }
         catch { Diagnostics.log("keystrokes: save failed — \(error.localizedDescription)") }
     }
 
@@ -382,6 +403,7 @@ final class KeystrokeCounter {
     }
 
     private func tearDown() {
+        modifierKeys.stop()
         timer?.invalidate()
         timer = nil
         for (center, token) in observers { center.removeObserver(token) }

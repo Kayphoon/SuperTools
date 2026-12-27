@@ -238,6 +238,75 @@ struct KeystrokeStatsTests {
         #expect(store.load().checkpoint == nil)
     }
 
+    @Test @MainActor func modifierPressesAddToTheDayAndSurviveARelaunch() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = KeystrokeStore(fileURL: directory.appendingPathComponent("keystrokes.json"))
+        let read = { KeystrokeTally.Sample(reading: 1_000, date: Date(), counterStart: Date(timeIntervalSince1970: 0)) }
+        let counter = KeystrokeCounter(store: store, read: read)
+        counter.countPress()
+        #expect(counter.current() == KeystrokeTally())
+        counter.setEnabled(true)
+        counter.countPress()
+        counter.countPress()
+        #expect(counter.current().days.values.reduce(0) { $0 + $1.count } == 2)
+        #expect(store.load().days.values.reduce(0) { $0 + $1.count } == 2)
+        counter.setEnabled(false)
+        counter.countPress()
+        #expect(counter.current().days.values.reduce(0) { $0 + $1.count } == 2)
+    }
+
+    // MARK: - Modifier and media keys
+
+    @Test func modifierCountsOnPressNotRelease() {
+        var keys = ModifierKeyPresses()
+        #expect(keys.flagsChanged(key: 55, flags: .command, timestamp: 1))
+        #expect(!keys.flagsChanged(key: 55, flags: [], timestamp: 2))
+        #expect(keys.flagsChanged(key: 63, flags: .function, timestamp: 3))
+        #expect(!keys.flagsChanged(key: 63, flags: [], timestamp: 4))
+    }
+
+    @Test func bothSidesOfAModifierCountSeparately() {
+        var keys = ModifierKeyPresses()
+        #expect(keys.flagsChanged(key: 56, flags: .shift, timestamp: 1))
+        #expect(keys.flagsChanged(key: 60, flags: .shift, timestamp: 2))
+        #expect(!keys.flagsChanged(key: 56, flags: .shift, timestamp: 3))
+        #expect(keys.flagsChanged(key: 56, flags: .shift, timestamp: 4))
+        #expect(!keys.flagsChanged(key: 56, flags: .shift, timestamp: 5))
+        #expect(!keys.flagsChanged(key: 60, flags: [], timestamp: 6))
+    }
+
+    @Test func modifierSeenByBothMonitorsCountsOnce() {
+        var keys = ModifierKeyPresses()
+        #expect(keys.flagsChanged(key: 55, flags: .command, timestamp: 1))
+        #expect(!keys.flagsChanged(key: 55, flags: .command, timestamp: 1))
+        #expect(!keys.flagsChanged(key: 55, flags: [], timestamp: 2))
+    }
+
+    @Test func missedReleaseDoesNotSwallowTheNextPress() {
+        var keys = ModifierKeyPresses()
+        #expect(keys.flagsChanged(key: 55, flags: .command, timestamp: 1))
+        #expect(keys.flagsChanged(key: 56, flags: .shift, timestamp: 2))
+        #expect(keys.flagsChanged(key: 55, flags: [.command, .shift], timestamp: 3))
+    }
+
+    @Test func capsLockCountsOncePerPress() {
+        var keys = ModifierKeyPresses(capsLockOn: false)
+        #expect(keys.flagsChanged(key: 57, flags: .capsLock, timestamp: 1))
+        #expect(!keys.flagsChanged(key: 57, flags: .capsLock, timestamp: 2))
+        #expect(keys.flagsChanged(key: 57, flags: [], timestamp: 3))
+        #expect(!keys.flagsChanged(key: 57, flags: [], timestamp: 4))
+    }
+
+    @Test func heldVolumeKeyCountsOnce() {
+        var keys = ModifierKeyPresses()
+        #expect(keys.mediaKey(data1: 0x0000_0A00))
+        #expect(!keys.mediaKey(data1: 0x0000_0A01))
+        #expect(!keys.mediaKey(data1: 0x0000_0B00))
+        #expect(keys.mediaKey(data1: 0x0000_0A00))
+        #expect(keys.mediaKey(data1: 0x0002_0A00))
+    }
+
     @Test func settingDefaultsOffAndPersists() throws {
         #expect(!NativeSettings().keystrokeStatsEnabled)
         #expect(try !JSONDecoder().decode(NativeSettings.self, from: Data("{}".utf8)).keystrokeStatsEnabled)
