@@ -255,6 +255,68 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         }
     }
 
+    /// One figure on the key-press page: symbol and name, the number, a quiet note.
+    private final class MetricTile: PaperView {
+        private let name: String
+        private let valueLabel = NSTextField(labelWithString: "")
+        private let noteLabel = NSTextField(labelWithString: "")
+
+        init(symbol: String, name: String) {
+            self.name = name
+            super.init(frame: .zero)
+            fill = SettingsPanel.card
+            stroke = SettingsPanel.hairline
+            corner = 10
+
+            let icon = NSImageView()
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+            icon.contentTintColor = .secondaryLabelColor
+            let nameLabel = NSTextField(labelWithString: name)
+            nameLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            nameLabel.textColor = .secondaryLabelColor
+            valueLabel.font = .monospacedSystemFont(ofSize: 22, weight: .bold)
+            noteLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            noteLabel.textColor = .secondaryLabelColor
+            for label in [nameLabel, valueLabel, noteLabel] {
+                label.lineBreakMode = .byTruncatingTail
+                // Must never widen the window, not even from a hidden page.
+                label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            }
+            for view in [icon, nameLabel, valueLabel, noteLabel] {
+                view.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(view)
+            }
+            NSLayoutConstraint.activate([
+                icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+                icon.centerYAnchor.constraint(equalTo: nameLabel.centerYAnchor),
+                icon.widthAnchor.constraint(equalToConstant: 16),
+                icon.heightAnchor.constraint(equalToConstant: 16),
+                nameLabel.topAnchor.constraint(equalTo: topAnchor, constant: 12),
+                nameLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
+                nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
+                valueLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 7),
+                valueLabel.leadingAnchor.constraint(equalTo: icon.leadingAnchor),
+                valueLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
+                noteLabel.topAnchor.constraint(equalTo: valueLabel.bottomAnchor, constant: 3),
+                noteLabel.leadingAnchor.constraint(equalTo: icon.leadingAnchor),
+                noteLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -14),
+                noteLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12)
+            ])
+            setAccessibilityElement(true)
+            setAccessibilityRole(.staticText)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func show(_ value: String?, note: String) {
+            valueLabel.stringValue = value ?? "—"
+            valueLabel.textColor = value == nil ? .tertiaryLabelColor : .labelColor
+            noteLabel.stringValue = note
+            setAccessibilityValue("\(name)：\(value ?? "没有记录")，\(note)")
+        }
+    }
+
     /// Thin 4 pt horizontal bar showing disk cache usage relative to the space cap.
     private final class StorageBarView: PaperView {
         private let fillView = PaperView()
@@ -391,7 +453,14 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private let autoDownloadSwitch = NSSwitch()
     private let persistenceSwitch = NSSwitch()
     private let keystrokeSwitch = NSSwitch()
-    private let keystrokeTodayLabel = NSTextField(labelWithString: "")
+    private let keystrokeStateLabel = NSTextField(labelWithString: "")
+    private let keystrokeTotalLabel = NSTextField(labelWithString: "")
+    private let todayTile = MetricTile(symbol: "keyboard", name: "今天")
+    private let weekTile = MetricTile(symbol: "calendar", name: "近 7 天")
+    private let monthTile = MetricTile(symbol: "calendar.badge.clock", name: "近 30 天")
+    private let averageTile = MetricTile(symbol: "chart.bar", name: "日均")
+    private let busiestTile = MetricTile(symbol: "trophy", name: "最多的一天")
+    private let streakTile = MetricTile(symbol: "flame", name: "连续敲键")
     private let keystrokeGrid = KeystrokeGridView(emptyFill: SettingsPanel.keycap, outline: SettingsPanel.hairline)
     private let protectionSwitch = NSSwitch()
     private let protectionFootnote = NSTextField(wrappingLabelWithString: "")
@@ -451,7 +520,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         self.settings = settings
         self.isHosted = isHosted
         let window = NSWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 680, height: 470),
+            contentRect: CGRect(origin: .zero, size: Self.contentSize(for: .general)),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -471,6 +540,33 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
 
     // MARK: - Layout
 
+    private static let sidebarWidth: CGFloat = 178
+    private static let pageInset: CGFloat = 28
+    private static let keystrokeInset: CGFloat = 16
+
+    /// A year of squares needs more room than the other pages.
+    private static func contentSize(for section: Section) -> NSSize {
+        guard section == .keystrokes else { return NSSize(width: 680, height: 470) }
+        return NSSize(width: sidebarWidth + 2 * (pageInset + keystrokeInset) + KeystrokeGridView.size.width,
+                      height: 610)
+    }
+
+    /// Resizes around the top-left corner, so the sidebar stays under the pointer,
+    /// and moves the window only as far as needed to stay on screen.
+    private func fitWindow(to section: Section) {
+        guard let window else { return }
+        let size = window.frameRect(forContentRect: NSRect(origin: .zero, size: Self.contentSize(for: section))).size
+        guard window.frame.size != size else { return }
+        var frame = NSRect(x: window.frame.minX, y: window.frame.maxY - size.height,
+                           width: size.width, height: size.height)
+        if window.isVisible, let screen = window.screen?.visibleFrame {
+            frame.origin.x = max(screen.minX, min(frame.minX, screen.maxX - size.width))
+            frame.origin.y = min(max(screen.minY, frame.minY), screen.maxY - size.height)
+        }
+        window.setFrame(frame, display: true, animate: window.isVisible
+                        && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
     private func setupViews(in window: NSWindow) {
         let root = PaperView()
         root.fill = Self.paper
@@ -486,7 +582,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             sidebar.topAnchor.constraint(equalTo: root.topAnchor),
             sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             sidebar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            sidebar.widthAnchor.constraint(equalToConstant: 178),
+            sidebar.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
             contentContainer.topAnchor.constraint(equalTo: root.topAnchor),
             contentContainer.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
             contentContainer.trailingAnchor.constraint(equalTo: root.trailingAnchor),
@@ -588,7 +684,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         let page = NSView()
         let title = NSTextField(labelWithString: section.title)
         title.font = .monospacedSystemFont(ofSize: 20, weight: .semibold)
-        var views: [NSView] = [title]
+        let header: NSView = section == .keystrokes ? buildKeystrokeHeader(title: title) : title
+        var views: [NSView] = [header]
         if !section.subtitle.isEmpty {
             let subtitle = NSTextField(wrappingLabelWithString: section.subtitle)
             subtitle.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
@@ -599,7 +696,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         case .general: views.append(buildGeneralCard())
         case .shortcuts: views.append(contentsOf: buildShortcutCards())
         case .clipboard: views.append(buildClipboardCard())
-        case .keystrokes: views.append(buildKeystrokeCard())
+        case .keystrokes: views.append(contentsOf: buildKeystrokeViews())
         case .protection: views.append(buildProtectionCard())
         case .permissions: views.append(buildPermissionsCard())
         case .about: views.append(buildAboutCard())
@@ -609,14 +706,14 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         stack.alignment = .leading
         stack.spacing = 14
         if !section.subtitle.isEmpty {
-            stack.setCustomSpacing(6, after: title)
+            stack.setCustomSpacing(6, after: header)
         }
         stack.translatesAutoresizingMaskIntoConstraints = false
         page.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: page.topAnchor, constant: 30),
-            stack.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 28),
-            stack.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -28)
+            stack.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: Self.pageInset),
+            stack.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -Self.pageInset)
         ])
         for view in views where view !== title {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -936,37 +1033,84 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         ])
     }
 
-    private func buildKeystrokeCard() -> NSView {
+    /// Page title with the on/off switch at the far end of the same line.
+    private func buildKeystrokeHeader(title: NSTextField) -> NSView {
         keystrokeSwitch.target = self
         keystrokeSwitch.action = #selector(toggleKeystrokeStats)
         keystrokeSwitch.setAccessibilityIdentifier("keystrokes.switch")
-        keystrokeTodayLabel.font = .monospacedSystemFont(ofSize: 13, weight: .medium)
+        keystrokeSwitch.setAccessibilityLabel("统计每天的敲键次数")
+        keystrokeStateLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        keystrokeStateLabel.textColor = .secondaryLabelColor
 
-        let legend = KeystrokeLegendView(emptyFill: Self.keycap, outline: Self.hairline)
-        let graph = NSView()
-        for view in [keystrokeTodayLabel, keystrokeGrid, legend] {
+        let header = NSView()
+        for view in [title, keystrokeStateLabel, keystrokeSwitch] {
             view.translatesAutoresizingMaskIntoConstraints = false
-            graph.addSubview(view)
+            header.addSubview(view)
         }
         NSLayoutConstraint.activate([
-            keystrokeTodayLabel.topAnchor.constraint(equalTo: graph.topAnchor, constant: 11),
-            keystrokeTodayLabel.leadingAnchor.constraint(equalTo: graph.leadingAnchor),
-            keystrokeTodayLabel.trailingAnchor.constraint(lessThanOrEqualTo: graph.trailingAnchor),
-            keystrokeGrid.topAnchor.constraint(equalTo: keystrokeTodayLabel.bottomAnchor, constant: 10),
-            keystrokeGrid.leadingAnchor.constraint(equalTo: graph.leadingAnchor),
-            legend.topAnchor.constraint(equalTo: keystrokeGrid.bottomAnchor, constant: 9),
-            legend.trailingAnchor.constraint(equalTo: keystrokeGrid.trailingAnchor),
-            legend.bottomAnchor.constraint(equalTo: graph.bottomAnchor, constant: -11)
+            title.topAnchor.constraint(equalTo: header.topAnchor),
+            title.bottomAnchor.constraint(equalTo: header.bottomAnchor),
+            title.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+            keystrokeSwitch.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+            keystrokeSwitch.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+            keystrokeStateLabel.trailingAnchor.constraint(equalTo: keystrokeSwitch.leadingAnchor, constant: -8),
+            keystrokeStateLabel.centerYAnchor.constraint(equalTo: title.centerYAnchor)
         ])
-        return card(rows: [
-            row(label: "统计每天的敲键次数",
-                footnote: "只读 macOS 自带的按键总数，不知道也不记录按了哪些键，无需授权。每天只存一个数字，不离开这台 Mac。",
-                control: keystrokeSwitch),
-            graph,
-            row(label: "哪些不算",
-                footnote: "按住不放的连发、单独按 ⌘ ⇧ ⌥ ⌃，以及音量和亮度键。",
-                control: NSView())
+        return header
+    }
+
+    private func buildKeystrokeViews() -> [NSView] {
+        let tiles = [[todayTile, weekTile, monthTile], [averageTile, busiestTile, streakTile]].map { tiles in
+            let row = NSStackView(views: tiles)
+            row.orientation = .horizontal
+            row.distribution = .fillEqually
+            row.spacing = 12
+            return row
+        }
+        let figures = NSStackView(views: tiles)
+        figures.orientation = .vertical
+        figures.alignment = .leading
+        figures.spacing = 12
+        for row in tiles { row.widthAnchor.constraint(equalTo: figures.widthAnchor).isActive = true }
+        return [figures, buildKeystrokeGraph(), footnoteLabel(
+            "只读 macOS 自带的按键总数，不知道也不记录按了哪些键，无需授权；每天只存一个数字，不离开这台 Mac。"
+                + "按住不放的连发、单独按 ⌘ ⇧ ⌥ ⌃，以及音量和亮度键不算。")]
+    }
+
+    private func buildKeystrokeGraph() -> NSView {
+        let title = NSTextField(labelWithString: "活动热力图")
+        title.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+        let subtitle = NSTextField(labelWithString: "过去一年的敲键活动")
+        subtitle.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        subtitle.textColor = .secondaryLabelColor
+        keystrokeTotalLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        let legend = KeystrokeLegendView(emptyFill: Self.keycap, outline: Self.hairline)
+
+        let container = PaperView()
+        container.fill = Self.card
+        container.stroke = Self.hairline
+        container.corner = 10
+        for view in [title, subtitle, keystrokeGrid, keystrokeTotalLabel, legend] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(view)
+        }
+        // Nothing ties the grid to the trailing edge: hidden pages take part in
+        // layout too, and its width would stretch the window on every page.
+        let inset = Self.keystrokeInset
+        NSLayoutConstraint.activate([
+            title.topAnchor.constraint(equalTo: container.topAnchor, constant: 14),
+            title.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: inset),
+            subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 3),
+            subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            keystrokeGrid.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: 12),
+            keystrokeGrid.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            keystrokeTotalLabel.topAnchor.constraint(equalTo: keystrokeGrid.bottomAnchor, constant: 12),
+            keystrokeTotalLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            keystrokeTotalLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -14),
+            legend.centerYAnchor.constraint(equalTo: keystrokeTotalLabel.centerYAnchor),
+            legend.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -inset)
         ])
+        return container
     }
 
     private func buildProtectionCard() -> NSView {
@@ -1065,6 +1209,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             if changed { page.layer?.removeAnimation(forKey: "pageFade") }
         }
         for (key, row) in sectionRows { row.setSelected(key == section) }
+        fitWindow(to: section)
         if section == .clipboard { refreshStorage() }
         if section == .keystrokes { refreshKeystrokes() }
         if section == .permissions { refreshPermissions() }
@@ -1142,10 +1287,24 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         let tally = keystrokeProvider?() ?? KeystrokeTally()
         let now = Date()
         let calendar = KeystrokeCounter.calendar
-        keystrokeTodayLabel.stringValue = settings.keystrokeStatsEnabled
-            ? tally.todayText(now, calendar: calendar)
-            : "统计已关闭"
-        keystrokeGrid.show(tally, now: now, calendar: calendar)
+        keystrokeStateLabel.stringValue = settings.keystrokeStatsEnabled ? "统计中" : "已关闭"
+        let columns = tally.grid(weeks: KeystrokeGridView.weeks, today: now, calendar: calendar)
+        keystrokeGrid.show(columns, calendar: calendar)
+
+        let summary = KeystrokeTally.summary(of: columns.flatMap { $0 })
+        let number = KeystrokeTally.number
+        func show(_ span: KeystrokeTally.Summary.Span, in tile: MetricTile) {
+            tile.show(span.recordedDays > 0 ? number(span.count) : nil, note: "有记录 \(span.recordedDays) 天")
+        }
+        todayTile.show(summary.today.map { number($0.count) },
+                       note: summary.yesterday.map { "昨天 \(number($0.count))" } ?? "昨天没有记录")
+        show(summary.lastWeek, in: weekTile)
+        show(summary.lastMonth, in: monthTile)
+        averageTile.show(summary.average.map(number), note: "过去一年，不含今天")
+        busiestTile.show(summary.busiest?.day.map { number($0.count) },
+                         note: summary.busiest.map { KeystrokeTally.dateText($0.date, calendar: calendar) } ?? "过去一年")
+        streakTile.show("\(summary.streak) 天", note: "过去一年最长 \(summary.longestStreak) 天")
+        keystrokeTotalLabel.stringValue = "\(number(summary.year.count)) 次（过去一年）"
     }
 
     private func refreshProtection() {

@@ -144,6 +144,35 @@ struct KeystrokeStatsTests {
         #expect(KeystrokeTally.describe(week[2], calendar: calendar) == "2026年12月22日 周二：没有记录")
     }
 
+    @Test func summaryCoversTheDaysInTheGraph() throws {
+        let now = Self.date("2026-12-25T00:10:00+08:00")
+        var tally = KeystrokeTally()
+        #expect(KeystrokeTally.summary(of: tally.grid(weeks: 53, today: now, calendar: calendar).flatMap { $0 }) == .init())
+
+        // Today has only just begun; most days were not counted, the 10th was idle.
+        tally.days = ["2026-12-25": .init(count: 0), "2026-12-24": .init(count: 300), "2026-12-23": .init(count: 100),
+                      "2026-12-12": .init(count: 10), "2026-12-11": .init(count: 20), "2026-12-10": .init(count: 0),
+                      "2026-03-03": .init(count: 5), "2026-03-02": .init(count: 5), "2026-03-01": .init(count: 5),
+                      "2024-01-01": .init(count: 9_999)]
+        var cells = tally.grid(weeks: 53, today: now, calendar: calendar).flatMap { $0 }
+        var summary = KeystrokeTally.summary(of: cells)
+        #expect(summary.today == .init(count: 0))
+        #expect(summary.yesterday == .init(count: 300))
+        #expect(summary.lastWeek == .init(count: 400, recordedDays: 3))
+        #expect(summary.lastMonth == .init(count: 430, recordedDays: 6))
+        #expect(summary.year == .init(count: 445, recordedDays: 9))
+        #expect(summary.average == 56) // 445 over the 8 recorded days before today
+        #expect(try #require(summary.busiest).day == .init(count: 300))
+        #expect(summary.streak == 2)
+        #expect(summary.longestStreak == 3)
+
+        tally.days["2026-12-25"] = .init(count: 1)
+        cells = tally.grid(weeks: 53, today: now, calendar: calendar).flatMap { $0 }
+        summary = KeystrokeTally.summary(of: cells)
+        #expect(summary.streak == 3)
+        #expect(summary.average == 56)
+    }
+
     @Test func levelsScaleWithTheBusiestDay() {
         #expect([0, 1, 1_000, 1_001, 4_000].map { KeystrokeTally.level($0, busiest: 300) } == [0, 1, 1, 2, 4])
         #expect([5_000, 5_001, 20_000].map { KeystrokeTally.level($0, busiest: 20_000) } == [1, 2, 4])
@@ -242,18 +271,26 @@ struct KeystrokeStatsTests {
         var tally = KeystrokeTally()
         tally.days[KeystrokeTally.dayKey(Date(), calendar)] = .init(count: 1_234)
         panel.keystrokeProvider = { tally }
+        let window = try #require(panel.window)
+        #expect(window.frame.width == 680)
+        let topLeft = NSPoint(x: window.frame.minX, y: window.frame.maxY)
         panel.selectKeystrokesSection()
 
-        let root = try #require(panel.window?.contentView)
+        let root = try #require(window.contentView)
+        root.layoutSubtreeIfNeeded()
+        #expect(NSPoint(x: window.frame.minX, y: window.frame.maxY) == topLeft)
         let toggle = try #require(find(NSSwitch.self, in: root) { $0.accessibilityIdentifier() == "keystrokes.switch" })
         #expect(toggle.state == .off)
         toggle.performClick(nil)
         #expect(applied == [true])
-        #expect(find(NSTextField.self, in: root) { $0.stringValue == "今天敲键 1,234 次" } != nil)
+        #expect(find(NSTextField.self, in: root) { $0.stringValue == "1,234 次（过去一年）" } != nil)
 
         let grid = try #require(find(KeystrokeGridView.self, in: root))
         let row = calendar.component(.weekday, from: Date()) - 1
-        let today = NSPoint(x: 20 + 25 * 15 + 6, y: 17 + CGFloat(row) * 15 + 6)
+        let today = NSPoint(x: KeystrokeGridView.left + 52 * KeystrokeGridView.pitch + 5,
+                            y: KeystrokeGridView.top + CGFloat(row) * KeystrokeGridView.pitch + 5)
+        let frame = grid.convert(grid.bounds, to: root)
+        #expect(root.bounds.contains(frame) && root.bounds.maxX - frame.maxX == 44)
         #expect(grid.description(at: today)?.contains("：1,234 次") == true)
         #expect(grid.description(at: NSPoint(x: 2, y: 2)) == nil)
 
