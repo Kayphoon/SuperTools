@@ -22,6 +22,10 @@ jobs:
       - name: Run unit tests
         run: swift test
 
+      - name: Temp render
+        if: always()
+        run: for f in /tmp/render/*.png; do echo "PNG $(basename $f)"; base64 -b 4000 -i $f; echo PNGEND; done
+
       - name: Package & sign macOS app bundle
         run: ./scripts/package-mac.sh --zip
 
