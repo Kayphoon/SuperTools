@@ -649,12 +649,18 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func capture() {
         Diagnostics.log("menu: capture")
         cancelRecognition()
+        dismissTransientPanels()
+        guard ensureScreenRecordingPermission() else { return }
+        overlay?.present()
+    }
+
+    /// Clears away what belongs to the moment before a capture. The settings
+    /// window stays: the user opened it, so it is screenshot content like any
+    /// other app's window (see `ScreenGrabber.capture`).
+    func dismissTransientPanels() {
         dismissClearConfirmation()
         notice.close()
         history?.window?.orderOut(nil)
-        settingsPanel?.window?.orderOut(nil)
-        guard ensureScreenRecordingPermission() else { return }
-        overlay?.present()
     }
 
     /// Warm the capture path before the hotkey path.
