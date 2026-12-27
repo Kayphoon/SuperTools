@@ -260,6 +260,19 @@ struct SettingsAndMenuTests {
         #expect(panel.window?.isVisible == true)
     }
 
+    @Test @MainActor func startingACaptureKeepsTheSettingsWindowOnScreen() throws {
+        let delegate = CaptureAppDelegate()
+        let panel = SettingsPanel(settings: NativeSettings())
+        delegate.settingsPanel = panel
+        defer { panel.close() }
+        let window = try #require(panel.window)
+        window.orderFrontRegardless()
+        #expect(window.isVisible)
+
+        delegate.dismissTransientPanels()
+        #expect(window.isVisible)
+    }
+
     @Test func launchAtLoginControllerHandlesBundleApprovalAndToggle() throws {
         var registerCalls = 0
         var unregisterCalls = 0

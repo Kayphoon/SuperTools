@@ -220,14 +220,14 @@ struct KeystrokeTally: Codable, Equatable {
         return "今天敲键 \(Self.countText(day))"
     }
 
-    static func dateText(_ date: Date, calendar: Calendar) -> String {
-        let parts = calendar.dateComponents([.year, .month, .day, .weekday], from: date)
+    static func shortDateText(_ date: Date, calendar: Calendar) -> String {
+        let parts = calendar.dateComponents([.month, .day, .weekday], from: date)
         let weekday = ["日", "一", "二", "三", "四", "五", "六"][(parts.weekday ?? 1) - 1]
-        return "\(parts.year ?? 0)年\(parts.month ?? 0)月\(parts.day ?? 0)日 周\(weekday)"
+        return "\(parts.month ?? 0)月\(parts.day ?? 0)日 周\(weekday)"
     }
 
     static func describe(_ cell: Cell, calendar: Calendar) -> String {
-        let date = dateText(cell.date, calendar: calendar)
+        let date = "\(calendar.component(.year, from: cell.date))年" + shortDateText(cell.date, calendar: calendar)
         guard let day = cell.day else { return "\(date)：没有记录" }
         return "\(date)：\(countText(day))"
     }

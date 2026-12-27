@@ -347,12 +347,14 @@ struct KeystrokeStatsTests {
 
         let grid = try #require(find(KeystrokeGridView.self, in: root))
         let row = calendar.component(.weekday, from: Date()) - 1
-        let today = NSPoint(x: KeystrokeGridView.left + 52 * KeystrokeGridView.pitch + 5,
+        let today = NSPoint(x: 52 * KeystrokeGridView.pitch + 5,
                             y: KeystrokeGridView.top + CGFloat(row) * KeystrokeGridView.pitch + 5)
-        let frame = grid.convert(grid.bounds, to: root)
-        #expect(root.bounds.contains(frame) && root.bounds.maxX - frame.maxX == 44)
+        // Opens on the latest week, with the start of the year scrolled away.
+        #expect(window.frame.width == 680)
+        #expect(grid.visibleRect.contains(today))
+        #expect(grid.visibleRect.minX > 0)
         #expect(grid.description(at: today)?.contains("：1,234 次") == true)
-        #expect(grid.description(at: NSPoint(x: 2, y: 2)) == nil)
+        #expect(grid.description(at: NSPoint(x: 2, y: 2)) == nil) // the month names
 
         let hosted = SettingsPanel(settings: NativeSettings(), isHosted: true)
         #expect(find(KeystrokeGridView.self, in: try #require(hosted.window?.contentView)) == nil)
