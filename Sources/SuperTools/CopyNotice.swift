@@ -151,9 +151,11 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         let notchWidth: CGFloat
         let compactFrame: CGRect
         let expandedFrame: CGRect
-        let topCornerRadius: CGFloat
         let bottomCornerRadius: CGFloat
         let expandedBottomCornerRadius: CGFloat
+
+        /// The window around one of the frames above, with room for the flares.
+        static func windowFrame(_ frame: CGRect) -> CGRect { frame.insetBy(dx: -CopyNotice.flareMargin, dy: 0) }
     }
 
     // MARK: - Palette & Typography
@@ -168,9 +170,8 @@ final class CopyNotice: NSObject, NSWindowDelegate {
             )
         }
 
-        static let notchShell = srgb(0x0F0E0D)
-        static let flatShell = srgb(0x191815, alpha: 0.96)
-        static let expandedCard = srgb(0x191815, alpha: 0.98)
+        /// Pure black: any lighter and the edge of the notch shows through.
+        static let notchShell = srgb(0x000000)
         static let shellBorder = srgb(0xF7F5EF, alpha: 0.14)
         static let parchment = srgb(0xF7F5EF)
         static let muted = srgb(0xF7F5EF, alpha: 0.64)
@@ -197,7 +198,11 @@ final class CopyNotice: NSObject, NSWindowDelegate {
 
     static let hoverExpandDelay: TimeInterval = 0.14
     static let hoverCollapseDelay: TimeInterval = 0.32
-    static let flatTopInset: CGFloat = 6
+    /// Concave curves into the top edge of the screen, drawn beside the visible frame.
+    static let compactFlare: CGFloat = 14
+    static let expandedFlare: CGFloat = 24
+    /// The window is this much wider on each side, in both phases, to hold them.
+    static let flareMargin: CGFloat = 24
 
     // MARK: - State
 
@@ -494,9 +499,8 @@ final class CopyNotice: NSObject, NSWindowDelegate {
                 notchWidth: notchWidth.rounded(),
                 compactFrame: compactFrame,
                 expandedFrame: expandedFrame,
-                topCornerRadius: 0,
-                bottomCornerRadius: 16,
-                expandedBottomCornerRadius: 22
+                bottomCornerRadius: 17,
+                expandedBottomCornerRadius: 28
             )
         } else {
             let maxAllowedWidth = max(220, screenFrame.width - 32)
@@ -507,7 +511,8 @@ final class CopyNotice: NSObject, NSWindowDelegate {
 
             let compactX = clampedX(screenFrame.midX - resolvedCompactWidth / 2, width: resolvedCompactWidth, in: screenFrame)
             let expandedX = clampedX(screenFrame.midX - resolvedExpandedWidth / 2, width: resolvedExpandedWidth, in: screenFrame)
-            let topY = screenFrame.maxY - flatTopInset
+            // Same shape and place as beside a notch, just without one in the middle.
+            let topY = screenFrame.maxY
 
             let compactFrame = CGRect(
                 x: compactX.rounded(),
@@ -526,9 +531,8 @@ final class CopyNotice: NSObject, NSWindowDelegate {
                 notchWidth: 0,
                 compactFrame: compactFrame,
                 expandedFrame: expandedFrame,
-                topCornerRadius: (resolvedCompactHeight / 2).rounded(),
-                bottomCornerRadius: (resolvedCompactHeight / 2).rounded(),
-                expandedBottomCornerRadius: 20
+                bottomCornerRadius: 17,
+                expandedBottomCornerRadius: 28
             )
         }
     }
@@ -674,7 +678,7 @@ final class CopyNotice: NSObject, NSWindowDelegate {
             auxiliaryLeft: auxLeft,
             auxiliaryRight: auxRight,
             compactWidth: compactWidth,
-            compactHeight: safeTop > 0 ? max(34, min(safeTop, 38)) : 34,
+            compactHeight: safeTop > 0 ? max(34, min(safeTop, 38)) : 36,
             expandedSize: CGSize(width: expandedWidth, height: expandedHeight)
         )
     }
@@ -682,7 +686,7 @@ final class CopyNotice: NSObject, NSWindowDelegate {
     private func createPanelIfNeeded(layout: IslandLayout) {
         if panel != nil { return }
         let window = IslandPanel(
-            contentRect: layout.compactFrame,
+            contentRect: IslandLayout.windowFrame(layout.compactFrame),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -701,7 +705,7 @@ final class CopyNotice: NSObject, NSWindowDelegate {
             self?.handleKeyEvent(event) ?? false
         }
 
-        let surface = IslandSurfaceView(frame: CGRect(origin: .zero, size: layout.compactFrame.size))
+        let surface = IslandSurfaceView(frame: CGRect(origin: .zero, size: IslandLayout.windowFrame(layout.compactFrame).size))
         surface.onHoverChanged = { [weak self] hovered in
             self?.handleHoverChanged(hovered)
         }
@@ -725,32 +729,27 @@ final class CopyNotice: NSObject, NSWindowDelegate {
 
         if reduceMotion {
             panel.alphaValue = 1
-            panel.setFrame(target, display: true)
+            panel.setFrame(IslandLayout.windowFrame(target), display: true)
             panel.orderFrontRegardless()
             return
         }
 
-        var start = target
-        if layout.hasNotch {
-            let tuckedWidth = max(layout.notchWidth, target.width * 0.56)
-            start = CGRect(
-                x: (target.midX - tuckedWidth / 2).rounded(),
-                y: target.maxY - target.height * 0.78,
-                width: tuckedWidth.rounded(),
-                height: (target.height * 0.78).rounded()
-            )
-            panel.alphaValue = 0.85
-        } else {
-            start.origin.y += 8
-            panel.alphaValue = 0
-        }
-
-        panel.setFrame(start, display: false)
+        let tuckedWidth = max(layout.notchWidth, target.width * 0.56)
+        let start = CGRect(
+            x: (target.midX - tuckedWidth / 2).rounded(),
+            y: target.maxY - target.height * 0.78,
+            width: tuckedWidth.rounded(),
+            height: (target.height * 0.78).rounded()
+        )
+        // Beside a notch it starts as part of it; elsewhere it has to fade in from nothing.
+        panel.alphaValue = layout.hasNotch ? 0.85 : 0
+        panel.setFrame(IslandLayout.windowFrame(start), display: false)
         panel.orderFrontRegardless()
+        surfaceView?.focusContent(appearing: true, delay: 0.08, duration: 0.24)
 
         if let layer = surfaceView?.layer {
             let spring = CASpringAnimation(keyPath: "transform.scale.x")
-            spring.fromValue = layout.hasNotch ? 0.88 : 0.94
+            spring.fromValue = 0.88
             spring.toValue = 1.0
             spring.damping = 20
             spring.stiffness = 320
@@ -760,19 +759,21 @@ final class CopyNotice: NSObject, NSWindowDelegate {
         }
 
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = layout.hasNotch ? 0.30 : 0.20
+            context.duration = 0.30
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 1.18, 0.42, 1.0)
             panel.animator().alphaValue = 1
-            panel.animator().setFrame(target, display: true)
+            panel.animator().setFrame(IslandLayout.windowFrame(target), display: true)
         }
     }
 
-    private func animateMorph(to frame: CGRect, layout: IslandLayout, expanded: Bool) {
+    private func animateMorph(to visibleFrame: CGRect, layout: IslandLayout, expanded: Bool) {
         guard let panel else { return }
+        let frame = IslandLayout.windowFrame(visibleFrame)
         if reduceMotion {
             panel.setFrame(frame, display: true)
             return
         }
+        surfaceView?.focusContent(appearing: true, delay: 0.04, duration: 0.2)
 
         if let layer = surfaceView?.layer {
             let spring = CASpringAnimation(keyPath: "bounds.size")
@@ -796,6 +797,7 @@ final class CopyNotice: NSObject, NSWindowDelegate {
             return
         }
         let targetPanel = panel
+        let targetSurface = surfaceView
         cancelHoverTimers()
         dismissWork?.cancel()
         dismissWork = nil
@@ -814,18 +816,15 @@ final class CopyNotice: NSObject, NSWindowDelegate {
             return
         }
 
-        var endFrame = targetPanel.frame
-        if layout.hasNotch {
-            let tuckedWidth = max(layout.notchWidth, endFrame.width * 0.54)
-            endFrame = CGRect(
-                x: (endFrame.midX - tuckedWidth / 2).rounded(),
-                y: endFrame.maxY - endFrame.height * 0.72,
-                width: tuckedWidth.rounded(),
-                height: (endFrame.height * 0.72).rounded()
-            )
-        } else {
-            endFrame.origin.y += 6
-        }
+        let visible = targetPanel.frame.insetBy(dx: Self.flareMargin, dy: 0)
+        let tuckedWidth = max(layout.notchWidth, visible.width * 0.54)
+        let endFrame = IslandLayout.windowFrame(CGRect(
+            x: (visible.midX - tuckedWidth / 2).rounded(),
+            y: visible.maxY - visible.height * 0.72,
+            width: tuckedWidth.rounded(),
+            height: (visible.height * 0.72).rounded()
+        ))
+        targetSurface?.focusContent(appearing: false, delay: 0, duration: 0.1)
 
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.14
@@ -1061,15 +1060,12 @@ final class CopyNotice: NSObject, NSWindowDelegate {
 
     private func updateSurfaceContent(notice: Notice, layout: IslandLayout, phase: Phase) {
         guard let surfaceView else { return }
-        let topR = layout.hasNotch ? 0 : (phase == .expanded ? layout.expandedBottomCornerRadius : layout.topCornerRadius)
         let bottomR = phase == .expanded ? layout.expandedBottomCornerRadius : layout.bottomCornerRadius
-        let fillColor = layout.hasNotch ? Palette.notchShell : (phase == .expanded ? Palette.expandedCard : Palette.flatShell)
         surfaceView.configureShell(
-            fill: fillColor,
+            fill: Palette.notchShell,
             border: Palette.shellBorder,
-            topRadius: topR,
-            bottomRadius: bottomR,
-            hasNotch: layout.hasNotch
+            flare: phase == .expanded ? Self.expandedFlare : Self.compactFlare,
+            bottomRadius: bottomR
         )
 
         if phase == .expanded {
@@ -1214,9 +1210,8 @@ private final class IslandSurfaceView: NSView {
 
     private var fillColor: NSColor = NSColor(srgbRed: 15 / 255, green: 14 / 255, blue: 13 / 255, alpha: 1)
     private var borderColor: NSColor = NSColor(srgbRed: 247 / 255, green: 245 / 255, blue: 239 / 255, alpha: 0.14)
-    private var topRadius: CGFloat = 0
+    private var flare: CGFloat = CopyNotice.compactFlare
     private var bottomRadius: CGFloat = 16
-    private var hasNotch = true
     private var actionHandlers: [() -> Void] = []
 
     var selectedPreviewText: String? {
@@ -1231,24 +1226,24 @@ private final class IslandSurfaceView: NSView {
         layer?.addSublayer(shapeLayer)
         layer?.addSublayer(borderLayer)
 
+        contentRoot.wantsLayer = true
         contentRoot.translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentRoot)
         NSLayoutConstraint.activate([
             contentRoot.topAnchor.constraint(equalTo: topAnchor),
-            contentRoot.leadingAnchor.constraint(equalTo: leadingAnchor),
-            contentRoot.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contentRoot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: CopyNotice.flareMargin),
+            contentRoot.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -CopyNotice.flareMargin),
             contentRoot.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func configureShell(fill: NSColor, border: NSColor, topRadius: CGFloat, bottomRadius: CGFloat, hasNotch: Bool) {
+    func configureShell(fill: NSColor, border: NSColor, flare: CGFloat, bottomRadius: CGFloat) {
         self.fillColor = fill
         self.borderColor = border
-        self.topRadius = topRadius
+        self.flare = flare
         self.bottomRadius = bottomRadius
-        self.hasNotch = hasNotch
         updateShellPaths()
     }
 
@@ -1261,8 +1256,9 @@ private final class IslandSurfaceView: NSView {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            // Not the transparent margins beside the island.
+            rect: bounds.insetBy(dx: CopyNotice.flareMargin, dy: 0),
+            options: [.mouseEnteredAndExited, .activeAlways],
             owner: self,
             userInfo: nil
         )
@@ -1287,59 +1283,37 @@ private final class IslandSurfaceView: NSView {
         guard bounds.width > 1, bounds.height > 1 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        let path = Self.asymmetricRoundedPath(in: bounds, topRadius: topRadius, bottomRadius: bottomRadius)
+        let shape = IslandShape(width: bounds.width - CopyNotice.flareMargin * 2, height: bounds.height,
+                                flare: flare, corner: bottomRadius)
+        let scale = window?.backingScaleFactor ?? 2
+        shapeLayer.contentsScale = scale
+        borderLayer.contentsScale = scale
         shapeLayer.frame = bounds
-        shapeLayer.path = path
+        shapeLayer.path = shape.path(centerX: bounds.midX, top: bounds.maxY)
         shapeLayer.fillColor = fillColor.cgColor
 
-        let strokeRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        // Open along the top, or the stroke would draw a line across the screen edge.
         borderLayer.frame = bounds
-        borderLayer.path = Self.asymmetricRoundedPath(
-            in: strokeRect,
-            topRadius: max(0, topRadius - 0.5),
-            bottomRadius: max(0, bottomRadius - 0.5)
-        )
+        borderLayer.path = shape.path(centerX: bounds.midX, top: bounds.maxY, closed: false)
         borderLayer.fillColor = nil
         borderLayer.strokeColor = borderColor.cgColor
         borderLayer.lineWidth = 1
         CATransaction.commit()
     }
 
-    /// Builds a path in AppKit's non-flipped coordinate space (y=0 bottom, y=maxY top).
-    private static func asymmetricRoundedPath(in rect: CGRect, topRadius: CGFloat, bottomRadius: CGFloat) -> CGPath {
-        let tr = min(topRadius, rect.width / 2, rect.height / 2)
-        let br = min(bottomRadius, rect.width / 2, rect.height / 2)
-        let path = CGMutablePath()
-        // Start at top-left
-        path.move(to: CGPoint(x: rect.minX, y: rect.maxY - tr))
-        if tr > 0 {
-            path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.maxY),
-                        tangent2End: CGPoint(x: rect.minX + tr, y: rect.maxY), radius: tr)
-        } else {
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+    func focusContent(appearing: Bool, delay: Double, duration: Double) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if appearing {
+            CATransaction.setCompletionBlock { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    IslandMotion.endFocus(self.contentRoot)
+                }
+            }
         }
-        // Top-right
-        path.addLine(to: CGPoint(x: rect.maxX - tr, y: rect.maxY))
-        if tr > 0 {
-            path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.maxY),
-                        tangent2End: CGPoint(x: rect.maxX, y: rect.maxY - tr), radius: tr)
-        }
-        // Bottom-right
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + br))
-        if br > 0 {
-            path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY),
-                        tangent2End: CGPoint(x: rect.maxX - br, y: rect.minY), radius: br)
-        } else {
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
-        }
-        // Bottom-left
-        path.addLine(to: CGPoint(x: rect.minX + br, y: rect.minY))
-        if br > 0 {
-            path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY),
-                        tangent2End: CGPoint(x: rect.minX, y: rect.minY + br), radius: br)
-        }
-        path.closeSubpath()
-        return path
+        IslandMotion.focus(contentRoot, appearing: appearing, delay: delay, duration: duration)
+        CATransaction.commit()
     }
 
     // MARK: - Render Compact

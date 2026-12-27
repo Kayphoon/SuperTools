@@ -77,14 +77,18 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     ]
 
     private let store: ClipboardStore
-    private let rootSurface = PaperSurfaceView(
-        fill: HistoryPalette.paper,
-        border: HistoryPalette.hairline,
-        cornerRadius: 14
-    )
+    private let rootSurface = PaperSurfaceView(fill: HistoryPalette.paper, border: nil, cornerRadius: 0)
+    private let island: HistoryIslandView
     private let searchBar = PaperSurfaceView(fill: HistoryPalette.searchBar, border: nil, cornerRadius: 0)
     private let listPane = PaperSurfaceView(fill: HistoryPalette.listColumn, border: nil, cornerRadius: 0)
     private let search = NSTextField()
+    private let filtersRow = NSStackView()
+    private var barHeight: NSLayoutConstraint?
+    /// The bar runs behind the notch: search stays left of it, filters right of it.
+    private var searchBesideNotch: NSLayoutConstraint?
+    private var searchBesideFilters: NSLayoutConstraint?
+    /// Replaced in tests, which run on displays without a notch.
+    var layoutForScreen: (NSScreen) -> HistoryIslandLayout = { HistoryIslandLayout.make(for: $0) }
     private var filterButtons: [HistoryFilter: FilterChipButton] = [:]
     private let table = NSTableView()
     private let scroll = NSScrollView()
@@ -132,21 +136,31 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     init(store: ClipboardStore, monitor: PasteboardMonitor) {
         self.monitor = monitor
         self.store = store
+        let layout = HistoryIslandLayout.make(
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            safeAreaTop: 0, auxiliaryLeft: nil, auxiliaryRight: nil
+        )
+        island = HistoryIslandView(content: rootSurface, layout: layout)
         let panel = HistoryWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 820, height: 520),
-            styleMask: [.borderless, .resizable, .fullSizeContentView, .nonactivatingPanel],
+            contentRect: HistoryIslandView.windowFrame(for: layout),
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         panel.title = "剪贴板历史"
-        panel.minSize = CGSize(width: 680, height: 420)
         panel.isReleasedWhenClosed = false
-        panel.hidesOnDeactivate = true
+        // Hiding on deactivation would skip the tuck-in when focus moves to another
+        // app, which every paste does; `appDidResignActive` closes the panel instead.
+        panel.hidesOnDeactivate = false
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.level = .floating
+        // The outline moves inside a fixed window, so the view draws its own shadow.
+        panel.hasShadow = false
+        panel.isMovable = false
+        // Black in light mode too: it has to read as one piece with the notch.
+        panel.appearance = NSAppearance(named: .darkAqua)
+        // Above the menu bar, like `CopyNotice`.
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         super.init(window: panel)
 
@@ -158,8 +172,14 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         preview.onCopyTextOnly = { [weak self] in self?.copySelectedTextOnly() }
         preview.onDelete = { [weak self] in self?.deleteSelected() }
 
-        panel.contentView = rootSurface
         buildLayout(in: rootSurface)
+        panel.contentView = island
+        island.onOutsideClick = { [weak self] in self?.dismiss() }
+        apply(layout)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appDidResignActive),
+            name: NSApplication.didResignActiveNotification, object: nil
+        )
     }
 
     required init?(coder: NSCoder) { nil }
@@ -189,7 +209,6 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         search.translatesAutoresizingMaskIntoConstraints = false
         searchBar.addSubview(search)
 
-        let filtersRow = NSStackView()
         filtersRow.orientation = .horizontal
         filtersRow.alignment = .centerY
         filtersRow.spacing = 4
@@ -218,7 +237,7 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.automaticallyAdjustsContentInsets = false
-        scroll.contentInsets = NSEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+        scroll.contentInsets = NSEdgeInsets(top: 6, left: 0, bottom: 16, right: 0)
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("entry"))
@@ -255,11 +274,16 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         let listWidth = listPane.widthAnchor.constraint(equalTo: content.widthAnchor, multiplier: 0.43)
         listWidth.priority = .defaultHigh
 
+        let barHeight = searchBar.heightAnchor.constraint(equalToConstant: 44)
+        self.barHeight = barHeight
+        searchBesideNotch = search.trailingAnchor.constraint(equalTo: searchBar.centerXAnchor)
+        searchBesideFilters = search.trailingAnchor.constraint(equalTo: filtersRow.leadingAnchor, constant: -10)
+
         NSLayoutConstraint.activate([
             searchBar.topAnchor.constraint(equalTo: content.topAnchor),
             searchBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             searchBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            searchBar.heightAnchor.constraint(equalToConstant: 48),
+            barHeight,
 
             icon.leadingAnchor.constraint(equalTo: searchBar.leadingAnchor, constant: 16),
             icon.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
@@ -267,7 +291,6 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
 
             search.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
             search.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
-            search.trailingAnchor.constraint(lessThanOrEqualTo: filtersRow.leadingAnchor, constant: -10),
 
             filtersRow.trailingAnchor.constraint(equalTo: searchBar.trailingAnchor, constant: -14),
             filtersRow.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
@@ -301,8 +324,26 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         ])
     }
 
+    func apply(_ layout: HistoryIslandLayout) {
+        barHeight?.constant = layout.barHeight
+        searchBesideFilters?.isActive = false
+        searchBesideNotch?.isActive = false
+        searchBesideNotch?.constant = -(layout.notchWidth / 2 + 10)
+        (layout.hasNotch ? searchBesideNotch : searchBesideFilters)?.isActive = true
+        window?.setFrame(HistoryIslandView.windowFrame(for: layout), display: false)
+        island.apply(layout)
+    }
+
+    /// The search field and the filters, in the bar's coordinates.
+    var barItemFrames: (search: CGRect, filters: CGRect) {
+        rootSurface.layoutSubtreeIfNeeded()
+        return (search.frame, filtersRow.frame)
+    }
+
     func present() {
         dismissGeneration += 1
+        // Reopened while still tucking in: focus has already gone back to the other app.
+        let wasDismissing = isDismissing
         isDismissing = false
         recognizingID = nil
         hasNavigated = false
@@ -314,18 +355,22 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
             return
         }
         Diagnostics.log("history: present() rows=\(rows.count) visible=\(panel.isVisible) active=\(NSApp.isActive)")
-        if !panel.isVisible { previousApp = NSWorkspace.shared.frontmostApplication }
-        let targetFrame = Self.frame(for: panel.frame.size)
-        panel.setFrame(targetFrame, display: false)
+        if !panel.isVisible || wasDismissing { previousApp = NSWorkspace.shared.frontmostApplication }
+        if let screen = Self.activeScreen { apply(layoutForScreen(screen)) }
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion || !panel.isVisible { island.settle(open: reduceMotion) }
         panel.makeKeyAndOrderFront(nil)
+        // Typing works from the first frame; nothing waits for the animation.
         panel.makeFirstResponder(search)
-        animateEntrance(panel: panel, targetFrame: targetFrame)
+        if !reduceMotion { island.animate(open: true) }
         NSApp.activate(ignoringOtherApps: true)
         Diagnostics.log("history: after orderFront visible=\(panel.isVisible) key=\(panel.isKeyWindow) active=\(NSApp.isActive)")
     }
 
     /// Clicking another app already moved focus there, so only hide.
     func windowDidResignKey(_ notification: Notification) { dismiss(restoreFocus: false) }
+
+    @objc private func appDidResignActive() { dismiss(restoreFocus: false) }
 
     func setFilter(_ filter: HistoryFilter) {
         activeFilter = filter
@@ -674,27 +719,11 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         }
     }
 
-    // MARK: - Entrance & Dismiss Animations
-
-    private func animateEntrance(panel: NSPanel, targetFrame: CGRect) {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
-            panel.setFrame(targetFrame, display: true)
-            panel.alphaValue = 1
-            return
-        }
-        var startFrame = targetFrame
-        startFrame.origin.y -= 6
-        panel.setFrame(startFrame, display: false)
-        panel.alphaValue = 0
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.16
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1, 0.36, 1)
-            panel.animator().alphaValue = 1
-            panel.animator().setFrame(targetFrame, display: true)
-        }
-    }
+    // MARK: - Dismiss
 
     private func dismiss(restoreFocus: Bool = true) {
+        // Handing focus back resigns key, which lands here again.
+        guard !isDismissing else { return }
         let target = previousApp
         previousApp = nil
         recognizingID = nil
@@ -703,50 +732,28 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
         dismissGeneration += 1
         let generation = dismissGeneration
 
-        let restoreApp: () -> Void = {
-            if restoreFocus, NSApp.isActive, let target,
-               target.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                target.activate(options: [])
-            }
-        }
-
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.orderOut(nil)
-            panel.alphaValue = 1
-            restoreApp()
-            return
-        }
-
-        let originFrame = panel.frame
-        var endFrame = originFrame
-        endFrame.origin.y -= 4
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.12
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().alphaValue = 0
-            panel.animator().setFrame(endFrame, display: true)
-        }, completionHandler: { [weak self] in
-            Task { @MainActor in
-                guard let self, self.dismissGeneration == generation else { return }
-                panel.orderOut(nil)
-                panel.setFrame(originFrame, display: false)
-                panel.alphaValue = 1
-                restoreApp()
+        } else {
+            island.animate(open: false) { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.dismissGeneration == generation else { return }
+                    panel.orderOut(nil)
+                }
             }
-        })
+        }
+        // Focus goes back at once; the panel finishes tucking in behind it.
+        if restoreFocus, NSApp.isActive, let target,
+           target.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            target.activate(options: [])
+        }
     }
 
     // MARK: - Helpers
 
-    private static func frame(for size: CGSize) -> CGRect {
+    private static var activeScreen: NSScreen? {
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-        guard let visible = screen?.visibleFrame else { return CGRect(origin: .zero, size: size) }
-        let width = min(size.width, visible.width - 40)
-        let height = min(size.height, visible.height - 40)
-        let x = visible.midX - width / 2
-        let y = min(visible.minY + visible.height * 0.62 - height / 2, visible.maxY - height - 20)
-        return CGRect(x: x.rounded(), y: max(y, visible.minY + 20).rounded(), width: width, height: height)
+        return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
     }
 
     static func quickPickIndex(for event: NSEvent) -> Int? {
@@ -756,15 +763,11 @@ final class HistoryPanel: NSWindowController, NSWindowDelegate, NSTextFieldDeleg
     }
 }
 
-// MARK: - Warm Paper Palette & Surface
+// MARK: - Black Island Palette & Surface
 
+/// One set of colours for light and dark mode: pure black where the panel meets the
+/// notch, barely lifted below it, with the warm ink the other windows use.
 private enum HistoryPalette {
-    static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
-        NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-        }
-    }
-
     static func srgb(_ hex: UInt32, alpha: CGFloat = 1) -> NSColor {
         NSColor(
             srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
@@ -774,28 +777,27 @@ private enum HistoryPalette {
         )
     }
 
-    static let paper = dynamic(light: srgb(0xF6F4ED), dark: srgb(0x221F19))
-    static let searchBar = dynamic(light: srgb(0xFAF9F4), dark: srgb(0x27241D))
-    static let listColumn = dynamic(light: srgb(0xF1EFE6), dark: srgb(0x1C1A15))
-    static let card = dynamic(light: srgb(0xFDFCF8), dark: srgb(0x2B2821))
-    static let imageWell = dynamic(light: srgb(0xEFECE2), dark: srgb(0x1A1813))
-    static let hairline = dynamic(light: srgb(0xDCD6C6), dark: srgb(0x443F34))
-    static let ink = dynamic(light: srgb(0x1E1D1A), dark: srgb(0xF3F0E6))
-    static let secondaryInk = dynamic(light: srgb(0x635E54), dark: srgb(0xABA496))
-    static let tertiaryInk = dynamic(light: srgb(0x8B8578), dark: srgb(0x7D776A))
+    static let paper = srgb(0x0F0E0D)
+    static let searchBar = srgb(0x000000)
+    static let listColumn = srgb(0x080807)
+    static let card = srgb(0x1C1A17)
+    static let imageWell = srgb(0x0A0908)
+    static let hairline = srgb(0x2E2B25)
+    static let ink = srgb(0xF3F0E6)
+    static let secondaryInk = srgb(0xABA496)
+    static let tertiaryInk = srgb(0x8A8477)
     static let terracotta = srgb(0xC96442)
     static let terracottaHover = srgb(0xD8724F)
-    static let terracottaText = dynamic(light: srgb(0xB45333), dark: srgb(0xE08161))
-    static let searchHighlight = dynamic(light: srgb(0xC96442, alpha: 0.22), dark: srgb(0xC96442, alpha: 0.34))
-    static let chipActiveBg = dynamic(light: srgb(0x1E1D1A), dark: srgb(0xF3F0E6))
-    static let chipActiveFg = dynamic(light: srgb(0xFAF8F4), dark: srgb(0x1E1D1A))
-    static let badgeSavedBg = dynamic(light: srgb(0xE6F4EC), dark: srgb(0x1F3B2D))
-    static let badgeSavedFg = dynamic(light: srgb(0x1E6B45), dark: srgb(0x7AD3A4))
-    static let badgePrivacyBg = dynamic(light: srgb(0xF4ECE2), dark: srgb(0x3B2E1E))
-    static let badgePrivacyFg = dynamic(light: srgb(0x8A4B08), dark: srgb(0xE8A54B))
-    static let buttonSubtleBg = dynamic(light: srgb(0x1E1D1A, alpha: 0.04), dark: srgb(0xF3F0E6, alpha: 0.06))
-    static let buttonSubtleHover = dynamic(light: srgb(0x1E1D1A, alpha: 0.09), dark: srgb(0xF3F0E6, alpha: 0.13))
-    static let hoverRow = dynamic(light: srgb(0x1E1D1A, alpha: 0.045), dark: srgb(0xF3F0E6, alpha: 0.055))
+    static let searchHighlight = srgb(0xC96442, alpha: 0.34)
+    static let chipActiveBg = srgb(0xF3F0E6)
+    static let chipActiveFg = srgb(0x1E1D1A)
+    static let badgeSavedBg = srgb(0x1F3B2D)
+    static let badgeSavedFg = srgb(0x7AD3A4)
+    static let badgePrivacyBg = srgb(0x3B2E1E)
+    static let badgePrivacyFg = srgb(0xE8A54B)
+    static let buttonSubtleBg = srgb(0xF3F0E6, alpha: 0.06)
+    static let buttonSubtleHover = srgb(0xF3F0E6, alpha: 0.13)
+    static let hoverRow = srgb(0xF3F0E6, alpha: 0.055)
 
     static func mono(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
         .monospacedSystemFont(ofSize: size, weight: weight)
@@ -842,6 +844,9 @@ private final class HistoryWindow: NSPanel {
     var onKeyDown: ((NSEvent) -> Bool)?
 
     override var canBecomeKey: Bool { true }
+
+    /// AppKit would otherwise be free to push the window below the menu bar.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // Command chords arrive here first; everything else goes through sendEvent.
@@ -1036,7 +1041,7 @@ private final class PaperActionButton: NSButton {
 
 // MARK: - List Row & Cell
 
-/// Warm paper elevated card selection with a crisp 1 pt border, terracotta left anchor,
+/// Elevated card selection with a crisp 1 pt border, terracotta left anchor,
 /// and 90 ms smooth state transition.
 private final class HistoryRowView: NSTableRowView {
     private let cardLayer = CALayer()
@@ -1266,12 +1271,16 @@ private final class HistoryCellView: NSTableCellView {
         }
 
         let displayTitle = primary.isEmpty ? " " : primary
+        // An attributed string brings its own line breaking; the label's is ignored.
+        let truncating = NSMutableParagraphStyle()
+        truncating.lineBreakMode = .byTruncatingTail
         titleLabel.attributedStringValue = EntryFormat.highlighted(
             displayTitle,
             query: query,
             font: HistoryPalette.mono(12, weight: .medium),
             color: HistoryPalette.ink,
-            highlightBackground: HistoryPalette.searchHighlight
+            highlightBackground: HistoryPalette.searchHighlight,
+            paragraphStyle: truncating
         )
 
         let appName = SourceApp.lookup(entry.sourceBundleID).name
@@ -1318,7 +1327,7 @@ struct HistoryActionHints: Equatable {
 }
 
 /// Right-hand pane: selectable text card or dual-mode image + OCR card on top,
-/// compact metadata below, and a warm paper action bar at the bottom.
+/// compact metadata below, and an action bar at the bottom.
 private final class HistoryPreviewView: NSView {
     var onCopyPrimary: (() -> Void)?
     var onCopyTextOnly: (() -> Void)?
@@ -1615,6 +1624,14 @@ private final class HistoryPreviewView: NSView {
         primaryButton.action = #selector(primaryClicked)
         addSubview(primaryButton)
 
+        // Any spare height goes to the preview, never into gaps between the info rows.
+        // Above content hugging: the hidden one of the two still takes part in layout.
+        for card in [textCard, imageCard] {
+            let fill = card.heightAnchor.constraint(equalToConstant: 2000)
+            fill.priority = NSLayoutConstraint.Priority(400)
+            fill.isActive = true
+        }
+
         NSLayoutConstraint.activate([
             textCard.topAnchor.constraint(equalTo: topAnchor, constant: 14),
             textCard.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
@@ -1640,7 +1657,7 @@ private final class HistoryPreviewView: NSView {
 
             footerRule.leadingAnchor.constraint(equalTo: leadingAnchor),
             footerRule.trailingAnchor.constraint(equalTo: trailingAnchor),
-            footerRule.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -46),
+            footerRule.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -52),
 
             footerHint.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             footerHint.centerYAnchor.constraint(equalTo: primaryButton.centerYAnchor),
@@ -1649,8 +1666,9 @@ private final class HistoryPreviewView: NSView {
             deleteButton.trailingAnchor.constraint(equalTo: primaryButton.leadingAnchor, constant: -8),
             deleteButton.centerYAnchor.constraint(equalTo: primaryButton.centerYAnchor),
 
-            primaryButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            primaryButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9)
+            // Kept clear of the panel's large bottom corner.
+            primaryButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -26),
+            primaryButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -13)
         ])
     }
 

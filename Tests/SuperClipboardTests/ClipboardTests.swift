@@ -1062,7 +1062,6 @@ struct ClipboardTests {
             #expect(notchLayout.notchWidth == 192)
             #expect(notchLayout.compactFrame.maxY == screen.maxY)
             #expect(notchLayout.expandedFrame.maxY == screen.maxY)
-            #expect(notchLayout.topCornerRadius == 0)
             #expect(notchLayout.bottomCornerRadius > 0)
 
             let flatLayout = CopyNotice.layout(
@@ -1075,9 +1074,11 @@ struct ClipboardTests {
                 expandedSize: CGSize(width: 408, height: 240)
             )
             #expect(!flatLayout.hasNotch)
-            #expect(flatLayout.compactFrame.maxY == screen.maxY - CopyNotice.flatTopInset)
-            #expect(flatLayout.expandedFrame.maxY == screen.maxY - CopyNotice.flatTopInset)
-            #expect(flatLayout.topCornerRadius == 17)
+            // Without a notch it hangs from the same edge with the same corners.
+            #expect(flatLayout.compactFrame.maxY == screen.maxY)
+            #expect(flatLayout.expandedFrame.maxY == screen.maxY)
+            #expect(flatLayout.bottomCornerRadius == notchLayout.bottomCornerRadius)
+            #expect(flatLayout.expandedBottomCornerRadius == notchLayout.expandedBottomCornerRadius)
 
             // Compact state never hijacks any keys.
             #expect(CopyNotice.resolveExpandedCommand(

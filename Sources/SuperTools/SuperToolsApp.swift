@@ -60,6 +60,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var lastCaptureTrigger: Date?
     private let ocr = CaptureAppDelegate.makeOCRService()
     private let notice = CopyNotice()
+    private let bulge = NotchBulge()
     private var ocrTask: Task<Void, Never>?
     private var copyChain: Task<Result<String?, Error>, Never>?
     private var ocrSequence = 0
@@ -173,6 +174,11 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
             history.onAutoPaste = { [weak self] target in self?.autoPaste(into: target) }
             self.history = history
+            bulge.isBusy = { [weak self] in
+                guard let self else { return true }
+                return self.history?.window?.isVisible == true || self.notice.phase != .hidden || self.overlay?.isCaptureActive == true
+            }
+            bulge.start()
             let settingsPanel = SettingsPanel(settings: settings, isHosted: isHosted)
             settingsPanel.onApply = { [weak self] updated in
                 guard let self else { return }
@@ -685,6 +691,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             offeredPastePermission = true
             PasteSynthesizer.requestPermission()
         }
+        bulge.hide()
         history?.present()
     }
 
@@ -984,6 +991,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         updater?.stop()
         keystrokes?.suspend()
         protection?.stopForTermination()
+        bulge.stop()
         history?.close()
         settingsPanel?.close()
         notice.close()

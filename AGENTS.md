@@ -12,7 +12,7 @@
 | `Sources/SuperCapture/UI/` | 非激活多屏截图浮层（`OverlayWindowController`、`CanvasView`）与手动滚动长截图会话（`ScrollCaptureController`，拼接匹配在 `Core/ScrollStitcher.swift`） |
 | `Sources/SuperClipboard/Monitor/` | 250 ms `changeCount` 剪贴板轮询与敏感类型过滤（`PasteboardMonitor`） |
 | `Sources/SuperClipboard/Storage/` | 内存 LRU 历史仓库（`ClipboardStore`）与有界图片磁盘缓存（`ImageDiskCache`） |
-| `Sources/SuperTools/` | 菜单栏宿主（`SuperToolsApp`）、Carbon 全局热键（`GlobalHotKeys`）、历史面板（`HistoryPanel`）、设置窗口（`SettingsPanel`）、每日敲键统计（`KeystrokeStats` / `KeystrokeGridView`）、自动更新器（`Updater` / `UpdatePrompt`）与配置持久化（`NativeSettings` / `SettingsStore`） |
+| `Sources/SuperTools/` | 菜单栏宿主（`SuperToolsApp`）、Carbon 全局热键（`GlobalHotKeys`）、历史面板（`HistoryPanel`，从刘海弹出的外形、布局、弹簧动画与刘海悬停鼓起在 `HistoryIsland`，复制提示 `CopyNotice` 共用同一外形）、设置窗口（`SettingsPanel`）、每日敲键统计（`KeystrokeStats` / `KeystrokeGridView`）、自动更新器（`Updater` / `UpdatePrompt`）与配置持久化（`NativeSettings` / `SettingsStore`） |
 | `Sources/SuperTools/ProtectionOverride/` | 隐藏 macOS 27.3「系统与 App 保护覆盖」胶囊与回退图标：总控（`ProtectionOverrideController`）、系统设置的备份 / 修改 / 恢复（`OverrideSettingsEditor`、`OverrideBackup`）、图标时机判断（`OverrideIconTracker` 纯状态机，`FallbackIconKeeper` 执行）、统一日志（`OverrideLogStream`）、文件授权（`OverrideFileAccess`） |
 | `THIRD_PARTY_NOTICES.md` | 改写自其他项目的代码及其许可声明，由打包脚本拷入 `.app` |
 | `Tests/SuperCaptureTests/` | 跨屏缩放合成、马赛克像素消除与八锚点几何单元测试 |
