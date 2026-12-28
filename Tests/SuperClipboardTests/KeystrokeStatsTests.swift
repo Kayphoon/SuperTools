@@ -144,7 +144,7 @@ struct KeystrokeStatsTests {
         #expect(KeystrokeTally.describe(week[2], calendar: calendar) == "2026年12月22日 周二：没有记录")
     }
 
-    @Test @MainActor func hoverHitsOnlyDrawnDays() throws {
+    @Test @MainActor func hoverIncludesGapsBetweenDays() throws {
         let now = Self.date("2026-12-25T15:00:00+08:00") // Friday
         let columns = KeystrokeTally().grid(weeks: KeystrokeGridView.weeks, today: now, calendar: calendar)
         let top = KeystrokeGridView.top
@@ -159,8 +159,8 @@ struct KeystrokeStatsTests {
         #expect(day(0, size.height - 0.5) == columns[0][6])
         #expect(day(-0.5, top) == nil)
         #expect(day(1, top - 0.5) == nil) // month labels
-        #expect(day(side, top) == nil) // between columns
-        #expect(day(1, top + side) == nil) // between rows
+        #expect(day(side, top) == columns[0][0]) // between columns
+        #expect(day(1, top + side) == columns[0][0]) // between rows
         #expect(day(0, size.height) == nil)
         #expect(day(size.width, top) == nil)
         #expect(day(size.width - 1, top + 6 * pitch) == nil) // tomorrow

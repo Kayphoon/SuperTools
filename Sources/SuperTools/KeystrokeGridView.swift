@@ -62,9 +62,8 @@ final class KeystrokeGridView: NSView {
         let column = Int(point.x / pitch)
         let row = Int((point.y - top) / pitch)
         guard columns.indices.contains(column), columns[column].indices.contains(row) else { return nil }
-        let rect = square(column, row)
-        guard rect.contains(point) else { return nil }
-        return (columns[column][row], rect)
+        // Gaps belong to the preceding day, but the tooltip anchors to the drawn square.
+        return (columns[column][row], square(column, row))
     }
 
     /// Screen coordinates, with positive y pointing up.
