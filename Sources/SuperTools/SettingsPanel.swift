@@ -1825,7 +1825,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         statusLabel.textColor = .secondaryLabelColor
         switch target {
         case .capture, .history:
-            statusLabel.stringValue = "请按下包含 Command / Option / Control 的组合键（Esc 取消）"
+            statusLabel.stringValue = "请按下包含 Command / Option / Control 的组合键，或 F1–F20 功能键（Esc 取消）"
         case .imageKey, .textKey:
             statusLabel.stringValue = "请按下截图后要用的确认键，可用回车、空格等普通键（Esc 取消）"
         }

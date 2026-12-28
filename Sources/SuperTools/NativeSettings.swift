@@ -25,9 +25,21 @@ struct NativeShortcut: Codable, Hashable {
         self.modifiers = carbonModifiers
     }
 
+    /// macOS virtual key codes for F1–F20. Function keys do not produce ordinary
+    /// text input, so they may be bound globally without Command/Option/Control.
+    static let functionKeyCodes: Set<Int> = [
+        122, 120, 99, 118, 96, 97, 98, 100, 101, 109,
+        103, 111, 105, 107, 113, 106, 64, 79, 80, 90
+    ]
+
+    var isFunctionKey: Bool {
+        Self.functionKeyCodes.contains(keyCode)
+    }
+
     func validate() throws {
+        let hasRequiredModifier = (modifiers & 6400 != 0) || isFunctionKey
         guard (0...127).contains(keyCode), modifiers >= 0,
-              modifiers & ~6912 == 0, modifiers & 6400 != 0 else {
+              modifiers & ~6912 == 0, hasRequiredModifier else {
             throw NativeSettingsError.invalidShortcut
         }
     }
@@ -342,7 +354,7 @@ enum NativeSettingsError: LocalizedError {
         switch self {
         case .reservedMenuShortcut: return "⌘Q 和 ⌘, 已用于退出和偏好设置，请换一组快捷键。"
         case .invalidRequest: return "设置请求无效。请使用正整数作为请求编号，并指定受支持的操作。"
-        case .invalidShortcut: return "请使用 0 到 127 范围内的键码，并至少按住 ⌘、⌥ 或 ⌃ 中的一个键。仅支持 ⌘、⇧、⌥ 和 ⌃ 修饰键。"
+        case .invalidShortcut: return "请使用 0 到 127 范围内的键码，并至少按住 ⌘、⌥ 或 ⌃ 中的一个键（F1–F20 功能键可单独使用）。仅支持 ⌘、⇧、⌥ 和 ⌃ 修饰键。"
         case .duplicateShortcuts: return "截图和剪贴板历史不能使用同一组快捷键。"
         case .duplicateActionKeys: return "「复制图片」和「识别文字」不能是同一个键。"
         case .lineTooLong: return "设置请求超过单行 8192 字节的上限。"

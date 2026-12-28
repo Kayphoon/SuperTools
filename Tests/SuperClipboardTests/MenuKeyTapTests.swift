@@ -24,6 +24,13 @@ struct MenuKeyTapTests {
         // The same bits as the settings recorder writes for a custom shortcut.
         let custom = NativeShortcut(keyCode: 0, modifierFlags: [.control, .option])
         #expect(MenuKeyTap.matches(keyCode: 0, flags: [.maskControl, .maskAlternate], shortcut: custom))
+
+        // Standalone F1 matches with or without macOS's secondary Fn flag, but not with Command/Shift.
+        let f1 = NativeShortcut(keyCode: 122, modifiers: 0)
+        #expect(MenuKeyTap.matches(keyCode: 122, flags: [], shortcut: f1))
+        #expect(MenuKeyTap.matches(keyCode: 122, flags: [.maskSecondaryFn], shortcut: f1))
+        #expect(!MenuKeyTap.matches(keyCode: 122, flags: [.maskCommand], shortcut: f1))
+        #expect(!MenuKeyTap.matches(keyCode: 122, flags: [.maskShift], shortcut: f1))
     }
 
     @Test func testInterceptsWhileActiveOnlyWhenOwnStatusMenuIsOpen() {

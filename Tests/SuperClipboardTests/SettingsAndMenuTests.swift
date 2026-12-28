@@ -495,4 +495,57 @@ struct SettingsAndMenuTests {
         panel.commitLimitText("5")
         #expect(applied.last?.clipboardHistoryLimit == 20)
     }
+
+    @Test @MainActor func functionKeysWorkWithoutModifiersWhileRegularKeysStillRequireOne() throws {
+        let f1 = NativeShortcut(keyCode: 122, modifierFlags: [.function])
+        #expect(f1.modifiers == 0)
+        #expect(f1.isFunctionKey)
+        #expect(f1.displayString == "F1")
+        #expect(f1.menuModifiers.isEmpty)
+        #expect(f1.keyEquivalent == String(UnicodeScalar(NSF1FunctionKey)!))
+        #expect(!f1.conflictsWithMenu)
+        try f1.validate()
+
+        // Every F1–F20 key is valid bare or with Shift alone.
+        for code in NativeShortcut.functionKeyCodes {
+            try NativeShortcut(keyCode: code, modifiers: 0).validate()
+            try NativeShortcut(keyCode: code, modifiers: 512).validate()
+        }
+        #expect(NativeShortcut(keyCode: 122, modifiers: 512).displayString == "⇧F1")
+
+        // Invalid modifier bits on a function key are still rejected.
+        #expect(throws: NativeSettingsError.self) {
+            try NativeShortcut(keyCode: 122, modifiers: 1).validate()
+        }
+        #expect(throws: NativeSettingsError.self) {
+            try NativeShortcut(keyCode: 122, modifiers: -1).validate()
+        }
+
+        // Ordinary keys still require Command, Option, or Control.
+        for shortcut in [
+            NativeShortcut(keyCode: 0, modifiers: 0),    // bare A
+            NativeShortcut(keyCode: 0, modifiers: 512),  // Shift+A
+            NativeShortcut(keyCode: 49, modifiers: 0),   // bare Space
+            NativeShortcut(keyCode: 19, modifiers: 0)    // bare 2
+        ] {
+            #expect(throws: NativeSettingsError.self) {
+                try shortcut.validate()
+            }
+        }
+
+        // Persistence round-trip and status menu rendering for bare F1.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SettingsStore(directory: directory)
+        let custom = NativeSettings(captureShortcut: f1, historyShortcut: .history)
+        try store.save(custom)
+        #expect(try store.load().captureShortcut == f1)
+
+        let delegate = CaptureAppDelegate()
+        let menu = delegate.makeStatusMenu(includeUpdates: false)
+        delegate.refreshStatusMenu(menu, settings: custom, hasScreenAccess: true)
+        let captureItem = menu.item(withTitle: "框选 / 窗口截图")
+        #expect(captureItem?.keyEquivalent == String(UnicodeScalar(NSF1FunctionKey)!))
+        #expect(captureItem?.keyEquivalentModifierMask == [])
+    }
 }
