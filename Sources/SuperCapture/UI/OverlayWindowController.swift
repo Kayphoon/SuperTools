@@ -51,6 +51,8 @@ public final class OverlayWindowController {
     /// The window a click would select right now: the one under the pointer
     /// while nothing is selected. `.null` when there is none.
     private(set) var hoverWindow = CGRect.null
+    /// Last observed pointer location in global AppKit coordinates.
+    private(set) var pointerLocation: CGPoint?
     /// Incremented whenever a click selects a whole window, so the canvas can
     /// play a crisp shutter-confirmation scale pulse.
     private(set) var windowClickPulseID = 0
@@ -112,12 +114,38 @@ public final class OverlayWindowController {
     public var imageKey = ActionKey.imageDefault
     public var textKey = ActionKey.textDefault
     var isDragging: Bool { gesture != nil }
+    var isCreatingSelection: Bool {
+        if case .create = gesture { return true }
+        return false
+    }
     var isMovingSelection: Bool {
         if case .move = gesture { return true }
         return false
     }
     var activeResizeHandle: ResizeHandle? {
         if case .resize(let handle, _) = gesture { return handle }
+        return nil
+    }
+    /// True while the user is aiming a starting pixel, dragging a new selection,
+    /// or resizing a selection handle.
+    var showsSelectionLoupe: Bool {
+        guard isPresented, !frames.isEmpty else { return false }
+        if selection.isNull {
+            return gesture == nil || isCreatingSelection
+        }
+        return isCreatingSelection || activeResizeHandle != nil
+    }
+
+    func loupeDisplayFrame(for pointer: CGPoint) -> CGRect? {
+        if let exact = frames.first(where: { $0.frame.contains(pointer) }) {
+            return exact.frame
+        }
+        if let boundary = frames.first(where: {
+            pointer.x >= $0.frame.minX && pointer.x <= $0.frame.maxX &&
+            pointer.y >= $0.frame.minY && pointer.y <= $0.frame.maxY
+        }) {
+            return boundary.frame
+        }
         return nil
     }
     var visibleAnnotations: [CaptureAnnotation] { annotations + (pendingAnnotation.map { [$0] } ?? []) }
@@ -214,6 +242,7 @@ public final class OverlayWindowController {
         self.scrollCaptureWarningPending = false
         self.gesture = nil
         self.hoverWindow = .null
+        self.pointerLocation = nil
         self.tool = .selection
         self.isPresented = true
     }
@@ -235,6 +264,7 @@ public final class OverlayWindowController {
         let token = generation
         selection = .null
         hoverWindow = .null
+        pointerLocation = nil
         windowTargets = []
         annotations.removeAll()
         undoSnapshots.removeAll()
@@ -263,7 +293,9 @@ public final class OverlayWindowController {
                 windowTargets = WindowTargets.targets(fromWindowList: windowList,
                                                       primaryHeight: NSScreen.screens.first?.frame.height ?? 0,
                                                       desktop: desktop)
-                hoverWindow = WindowTargets.window(at: NSEvent.mouseLocation, in: windowTargets) ?? .null
+                let initialMouse = NSEvent.mouseLocation
+                pointerLocation = initialMouse
+                hoverWindow = WindowTargets.window(at: initialMouse, in: windowTargets) ?? .null
                 Diagnostics.log("overlay: captured \(images.count) frame(s), \(windowTargets.count) window target(s)")
                 for (panel, display) in zip(panels, images) {
                     guard let canvas = panel.contentView as? CanvasView else { continue }
@@ -411,22 +443,32 @@ public final class OverlayWindowController {
         for panel in panels { (panel.contentView as? CanvasView)?.refresh() }
     }
 
+    func refreshLoupe() {
+        for panel in panels { (panel.contentView as? CanvasView)?.refreshLoupe() }
+    }
+
     /// Tracks the window under the pointer while nothing is selected, so the
     /// overlay can show which window a click would capture.
     func hover(at point: CGPoint) {
+        let pointerChanged = pointerLocation != point
+        pointerLocation = point
         let target: CGRect
         if isPresented, !frames.isEmpty, gesture == nil, selection.isNull {
             target = WindowTargets.window(at: point, in: windowTargets) ?? .null
         } else {
             target = .null
         }
-        guard target != hoverWindow else { return }
-        hoverWindow = target
-        refresh()
+        if target != hoverWindow {
+            hoverWindow = target
+            refresh()
+        } else if pointerChanged {
+            refreshLoupe()
+        }
     }
 
     func begin(at point: CGPoint) {
         guard isPresented, !frames.isEmpty else { return }
+        pointerLocation = point
         scrollCaptureWarningPending = false
         if tool != .selection, selection.contains(point), annotations.count < 200 {
             gesture = .annotate(point)
@@ -461,6 +503,7 @@ public final class OverlayWindowController {
 
     func drag(to point: CGPoint) {
         guard let gesture else { return }
+        pointerLocation = point
         switch gesture {
         case .create(let start):
             // Pointer jitter inside the click tolerance is not a drag yet: keep
@@ -483,6 +526,7 @@ public final class OverlayWindowController {
     }
 
     func end(at point: CGPoint) {
+        pointerLocation = point
         var clickStart: CGPoint?
         if case .create(let start) = gesture { clickStart = start }
         drag(to: point)
@@ -578,6 +622,7 @@ public final class OverlayWindowController {
             (panel.contentView as? CanvasView)?.image = nil
         }
         frames.removeAll()
+        pointerLocation = nil
         session?.start()
         return true
     }
@@ -661,6 +706,7 @@ public final class OverlayWindowController {
         gesture = nil
         selection = .null
         hoverWindow = .null
+        pointerLocation = nil
         windowTargets = []
         // Back to a menu bar app once the capture finishes so no Dock icon or
         // app-switcher entry lingers after the overlay closes.

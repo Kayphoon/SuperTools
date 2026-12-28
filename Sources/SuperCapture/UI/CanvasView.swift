@@ -108,6 +108,10 @@ final class CanvasView: NSView {
         didSet {
             guard image !== oldValue else { return }
             mosaicCache.removeAll()
+            loupeView.clear()
+            if image == nil {
+                loupeView.isHidden = true
+            }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             imageLayer.contents = image
@@ -178,6 +182,8 @@ final class CanvasView: NSView {
     private let hintSurface = CaptureSurfaceView(cornerRadius: 11, withinWindowBlending: true)
     private let hintLabel = NSTextField(labelWithString: "拖动框选 · Esc 取消")
 
+    let loupeView = SelectionLoupeView()
+
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -191,6 +197,7 @@ final class CanvasView: NSView {
         buildWarningStrip()
         buildSizeBadge()
         buildPreSelectionHint()
+        buildLoupe()
         updateAccessibilityLabel(imageKey: .imageDefault, textKey: .textDefault)
     }
 
@@ -220,6 +227,7 @@ final class CanvasView: NSView {
         for surface in [toolbarSurface, drawerSurface, warningSurface, sizeBadgeSurface, hintSurface] {
             surface.syncScale(scale)
         }
+        loupeView.syncScale(scale)
         for sublayer in [stage.layer, imageLayer, dimLayer, annotationLayer, selectionChromeLayer,
                          outlineLayer, cornerLayer, activeHandleLayer, hoverContainerLayer] as [CALayer?] {
             sublayer?.contentsScale = scale
@@ -483,6 +491,11 @@ final class CanvasView: NSView {
         addSubview(hintSurface)
     }
 
+    private func buildLoupe() {
+        loupeView.isHidden = true
+        addSubview(loupeView)
+    }
+
     private static let noAnimations: [String: CAAction] = [
         "position": NSNull(), "bounds": NSNull(), "frame": NSNull(), "path": NSNull(),
         "contents": NSNull(), "hidden": NSNull(), "sublayers": NSNull(), "opacity": NSNull(),
@@ -637,12 +650,38 @@ final class CanvasView: NSView {
                          showDrawer: showDrawer,
                          showWarning: showWarning,
                          coordinator: coordinator)
+        refreshLoupe()
 
         let cursorKey = "\(selected)|\(coordinator.tool)|\(toolbarSurface.isHidden)|\(drawerSurface.isHidden)|\(warningSurface.isHidden)"
         if cursorKey != lastCursorInvalidationKey {
             lastCursorInvalidationKey = cursorKey
             window?.invalidateCursorRects(for: self)
         }
+    }
+
+    func refreshLoupe() {
+        guard let coordinator,
+              coordinator.showsSelectionLoupe,
+              let pointer = coordinator.pointerLocation,
+              coordinator.loupeDisplayFrame(for: pointer) == displayFrame,
+              let image else {
+            loupeView.isHidden = true
+            return
+        }
+        let localPoint = CGPoint(
+            x: min(max(pointer.x - displayFrame.minX, 0), bounds.width),
+            y: min(max(pointer.y - displayFrame.minY, 0), bounds.height)
+        )
+        let avoiding = sizeBadgeSurface.isHidden ? nil : sizeBadgeSurface.frame
+        let placed = SelectionLoupeLayout.place(
+            pointer: localPoint,
+            in: bounds,
+            loupeSize: SelectionLoupeView.loupeSize,
+            avoiding: avoiding
+        )
+        loupeView.frame = placed.frame
+        loupeView.update(image: image, localPointer: localPoint, displaySize: displayFrame.size)
+        loupeView.isHidden = false
     }
 
     private func updateSizeBadge(selected: CGRect, coordinator: OverlayWindowController) {

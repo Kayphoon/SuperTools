@@ -454,4 +454,189 @@ struct CaptureRedesignTests {
         }
         #expect(await service.isPrepared == false)
     }
+
+    // MARK: - Selection magnifier loupe
+
+    @Test func testSelectionLoupePlacementFlipsAtEdgesAndAvoidsSizeBadge() {
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let size = SelectionLoupeView.loupeSize
+
+        // Interior pointer defaults to bottom-right of cursor.
+        let interior = SelectionLoupeLayout.place(
+            pointer: CGPoint(x: 400, y: 500),
+            in: bounds,
+            loupeSize: size
+        )
+        #expect(interior.quadrant == .bottomRight)
+        #expect(interior.frame.minX == 420)
+        #expect(interior.frame.maxY == 480)
+
+        // Near right edge flips to bottom-left.
+        let nearRight = SelectionLoupeLayout.place(
+            pointer: CGPoint(x: 1120, y: 500),
+            in: bounds,
+            loupeSize: size
+        )
+        #expect(nearRight.quadrant == .bottomLeft)
+        #expect(nearRight.frame.maxX == 1100)
+
+        // Near bottom edge flips to top-right.
+        let nearBottom = SelectionLoupeLayout.place(
+            pointer: CGPoint(x: 400, y: 80),
+            in: bounds,
+            loupeSize: size
+        )
+        #expect(nearBottom.quadrant == .topRight)
+        #expect(nearBottom.frame.minY == 100)
+
+        // Near bottom-right corner flips to top-left.
+        let nearCorner = SelectionLoupeLayout.place(
+            pointer: CGPoint(x: 1140, y: 60),
+            in: bounds,
+            loupeSize: size
+        )
+        #expect(nearCorner.quadrant == .topLeft)
+        #expect(nearCorner.frame.maxX <= bounds.maxX - 10)
+        #expect(nearCorner.frame.minY >= bounds.minY + 10)
+
+        // When bottom-right collides with the size badge, pick another clear quadrant.
+        let badgeInBottomRight = CGRect(x: 415, y: 380, width: 120, height: 24)
+        let avoiding = SelectionLoupeLayout.place(
+            pointer: CGPoint(x: 400, y: 500),
+            in: bounds,
+            loupeSize: size,
+            avoiding: badgeInBottomRight
+        )
+        #expect(avoiding.quadrant == .bottomLeft)
+        #expect(!avoiding.frame.intersects(badgeInBottomRight))
+    }
+
+    @Test func testSelectionLoupeCropPlanCentersPixelAndClampsCorners() throws {
+        // 2x Retina display: 500x400 pt -> 1000x800 px.
+        let displaySize = CGSize(width: 500, height: 400)
+
+        // Interior point (200, 300) in bottom-left AppKit coords -> (400, 200) in top-left pixels.
+        let center = try #require(SelectionLoupeLayout.cropPlan(
+            localPointer: CGPoint(x: 200, y: 300),
+            displaySize: displaySize,
+            imageWidth: 1000,
+            imageHeight: 800
+        ))
+        #expect(center.samplePixelX == 400)
+        #expect(center.samplePixelY == 200)
+        #expect(center.sourceRect == CGRect(x: 383, y: 188, width: 35, height: 25))
+        #expect(center.contentFrame == CGRect(x: 0, y: 0, width: 140, height: 100))
+        #expect(center.displayX == 200)
+        #expect(center.displayY == 100)
+
+        // Top-left corner (0, 400) -> pixel (0, 0). Clamped crop shifts into right/bottom of viewport
+        // so pixel (0, 0) lands squarely under the center reticle [68, 72) x [48, 52).
+        let topLeft = try #require(SelectionLoupeLayout.cropPlan(
+            localPointer: CGPoint(x: 0, y: 400),
+            displaySize: displaySize,
+            imageWidth: 1000,
+            imageHeight: 800
+        ))
+        #expect(topLeft.samplePixelX == 0)
+        #expect(topLeft.samplePixelY == 0)
+        #expect(topLeft.sourceRect == CGRect(x: 0, y: 0, width: 18, height: 13))
+        #expect(topLeft.contentFrame == CGRect(x: 68, y: 0, width: 72, height: 52))
+
+        // Bottom-right corner (500, 0) -> pixel (999, 799).
+        let bottomRight = try #require(SelectionLoupeLayout.cropPlan(
+            localPointer: CGPoint(x: 500, y: 0),
+            displaySize: displaySize,
+            imageWidth: 1000,
+            imageHeight: 800
+        ))
+        #expect(bottomRight.samplePixelX == 999)
+        #expect(bottomRight.samplePixelY == 799)
+        #expect(bottomRight.sourceRect == CGRect(x: 982, y: 787, width: 18, height: 13))
+        #expect(bottomRight.contentFrame == CGRect(x: 0, y: 48, width: 72, height: 52))
+    }
+
+    @Test func testSelectionLoupeSamplesExactSRGBPixelColor() throws {
+        let srgb = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 20,
+            height: 20,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(NSColor(srgbRed: 0.1, green: 0.2, blue: 0.3, alpha: 1).cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+        // Paint terracotta #C96442 at top-left CGImage pixel (7, 4) -> CGContext y = 20 - 1 - 4 = 15.
+        ctx.setFillColor(NSColor(srgbRed: 0xC9 / 255.0, green: 0x64 / 255.0, blue: 0x42 / 255.0, alpha: 1).cgColor)
+        ctx.fill(CGRect(x: 7, y: 15, width: 1, height: 1))
+
+        let image = try #require(ctx.makeImage())
+        let color = try #require(SelectionLoupeLayout.sampleRGB(from: image, x: 7, y: 4))
+        #expect(color == SelectionLoupeLayout.RGBColor(red: 0xC9, green: 0x64, blue: 0x42))
+        #expect(color.hexString == "#C96442")
+    }
+
+    @Test func testOverlayLoupeVisibilityLifecycleAndMultiDisplayRouting() throws {
+        let leftDisplay = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let rightDisplay = CGRect(x: 1000, y: 0, width: 1000, height: 800)
+        let leftFrame = DisplayFrame(frame: leftDisplay, image: try makeTestImage(width: 2000, height: 1600))
+        let rightFrame = DisplayFrame(frame: rightDisplay, image: try makeTestImage(width: 2000, height: 1600))
+        let controller = OverlayWindowController(prepareUI: false)
+        controller.seedForTesting(frames: [leftFrame, rightFrame])
+
+        // Pre-selection aiming: loupe is active and follows hover across displays.
+        #expect(controller.showsSelectionLoupe)
+        controller.hover(at: CGPoint(x: 200, y: 300))
+        #expect(controller.pointerLocation == CGPoint(x: 200, y: 300))
+        #expect(controller.loupeDisplayFrame(for: CGPoint(x: 200, y: 300)) == leftDisplay)
+        #expect(controller.loupeDisplayFrame(for: CGPoint(x: 1000, y: 300)) == rightDisplay)
+        #expect(controller.loupeDisplayFrame(for: CGPoint(x: 2000, y: 800)) == rightDisplay)
+
+        // Dragging to create a selection keeps the loupe visible.
+        controller.begin(at: CGPoint(x: 100, y: 100))
+        controller.drag(to: CGPoint(x: 400, y: 300))
+        #expect(controller.showsSelectionLoupe)
+        #expect(controller.pointerLocation == CGPoint(x: 400, y: 300))
+
+        // Releasing hides the loupe so toolbar/review stay unobstructed.
+        controller.end(at: CGPoint(x: 400, y: 300))
+        #expect(!controller.selection.isNull)
+        #expect(!controller.showsSelectionLoupe)
+
+        // Moving the selection keeps the loupe hidden.
+        controller.begin(at: CGPoint(x: 250, y: 200))
+        controller.drag(to: CGPoint(x: 280, y: 220))
+        #expect(!controller.showsSelectionLoupe)
+        controller.end(at: CGPoint(x: 280, y: 220))
+
+        // Grabbing a resize handle re-enables the loupe for pixel-accurate fine-tuning.
+        let topRight = ResizeHandle.topRight.point(in: controller.selection)
+        controller.begin(at: topRight)
+        controller.drag(to: CGPoint(x: topRight.x + 12, y: topRight.y + 8))
+        #expect(controller.showsSelectionLoupe)
+        controller.end(at: CGPoint(x: topRight.x + 12, y: topRight.y + 8))
+        #expect(!controller.showsSelectionLoupe)
+
+        // Drawing an annotation does not show the selection loupe.
+        controller.tool = .rectangle
+        controller.begin(at: CGPoint(x: 180, y: 180))
+        controller.drag(to: CGPoint(x: 260, y: 240))
+        #expect(!controller.showsSelectionLoupe)
+        controller.end(at: CGPoint(x: 260, y: 240))
+
+        // CanvasView renders and hides the loupe cleanly according to coordinator state.
+        let canvas = CanvasView(frame: CGRect(origin: .zero, size: leftDisplay.size))
+        canvas.displayFrame = leftDisplay
+        canvas.image = leftFrame.image
+        canvas.coordinator = controller
+        canvas.refresh()
+        #expect(canvas.loupeView.isHidden)
+
+        // Clearing selection via cancel hides everything and drops pointerLocation.
+        controller.cancel()
+        #expect(!controller.showsSelectionLoupe)
+        #expect(controller.pointerLocation == nil)
+    }
 }
