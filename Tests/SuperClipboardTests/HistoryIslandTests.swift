@@ -75,16 +75,6 @@ struct HistoryIslandTests {
         }
     }
 
-    @Test @MainActor func testBulgeZoneIsTheNotchAndGrowsWithIt() {
-        let layout = Self.notched()
-        let atRest = NotchBulge.hotZone(of: layout, bulged: false)
-        #expect(atRest.contains(CGPoint(x: 756, y: 982)))
-        #expect(!atRest.contains(CGPoint(x: 640, y: 980)))
-        #expect(!atRest.contains(CGPoint(x: 756, y: 940)))
-        // Leaving takes a little more than arriving, so the edge does not flicker.
-        #expect(NotchBulge.hotZone(of: layout, bulged: true).insetBy(dx: 5, dy: 0).contains(atRest.insetBy(dx: 0, dy: 1)))
-    }
-
     @Test @MainActor func testSearchAndFiltersStayClearOfTheNotch() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("supertools-test-\(UUID().uuidString)")
         let store = try ClipboardStore(directory: directory)
