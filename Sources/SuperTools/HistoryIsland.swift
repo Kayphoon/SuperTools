@@ -30,11 +30,6 @@ struct HistoryIslandLayout: Equatable {
             : IslandShape(width: 192, height: 0, flare: 6, corner: 10)
     }
 
-    /// The notch swelling a little while the pointer is on it.
-    var bulgeShape: IslandShape {
-        IslandShape(width: notchWidth + 20, height: notchHeight + 7, flare: 9, corner: 13)
-    }
-
     static func make(
         screenFrame: CGRect,
         safeAreaTop: CGFloat,
@@ -137,8 +132,6 @@ enum IslandMotion {
         case open
         /// Back into the notch, without any.
         case close
-        /// The small, livelier swell of the notch.
-        case bulge
     }
 
     private struct Spring {
@@ -162,9 +155,6 @@ enum IslandMotion {
         case .close:
             width = Spring(stiffness: 460, damping: 40, mass: 0.85)
             height = Spring(stiffness: 460, damping: 40.5, mass: 0.9)
-        case .bulge:
-            width = Spring(stiffness: 320, damping: 24, mass: 0.85)
-            height = Spring(stiffness: 320, damping: 22, mass: 0.85)
         }
         // The curves lead on the way out and linger on the way in, so that no frame looks square.
         let radius = kind == .open
@@ -400,124 +390,5 @@ final class HistoryIslandView: NSView {
         shade.shadowPath = closedPath
         // Open along the top, or the stroke would draw a line across the screen edge.
         edge.path = path(for: shape, closed: false)
-    }
-}
-
-// MARK: - Notch bulge
-
-/// Swells the notch a little while the pointer is on it. Purely a greeting: the panel
-/// still opens by shortcut only. Nothing is on screen until the pointer gets there, so
-/// screenshots never contain a painted notch.
-@MainActor
-final class NotchBulge {
-    /// True while something else already hangs from the notch.
-    var isBusy: () -> Bool = { false }
-
-    private var monitors: [Any] = []
-    private var panel: NSPanel?
-    private var layout: HistoryIslandLayout?
-    private let shape = CAShapeLayer()
-    private var isOut = false
-    private var run = 0
-
-    private static let margin = CGSize(width: 40, height: 24)
-
-    func start() {
-        guard monitors.isEmpty else { return }
-        // Pointer position only, no permission needed; other apps' events arrive through
-        // the global monitor and our own through the local one.
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved, handler: { [weak self] _ in
-            MainActor.assumeIsolated { self?.pointerMoved(to: NSEvent.mouseLocation) }
-        }) { monitors.append(global) }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved, handler: { [weak self] event in
-            MainActor.assumeIsolated { self?.pointerMoved(to: NSEvent.mouseLocation) }
-            return event
-        }) { monitors.append(local) }
-    }
-
-    func stop() {
-        monitors.forEach(NSEvent.removeMonitor)
-        monitors = []
-        hide()
-    }
-
-    /// Gives way to the panel or a notice at once.
-    func hide() {
-        run += 1
-        isOut = false
-        panel?.orderOut(nil)
-    }
-
-    static func hotZone(of layout: HistoryIslandLayout, bulged: Bool) -> CGRect {
-        let shape = bulged ? layout.bulgeShape : layout.closedShape
-        // One point beyond the top: the pointer rests on the very edge of the screen.
-        return CGRect(x: layout.surface.midX - shape.width / 2, y: layout.surface.maxY - shape.height,
-                      width: shape.width, height: shape.height + 1)
-    }
-
-    private func pointerMoved(to point: CGPoint) {
-        if isOut, let layout {
-            if isBusy() { hide() } else if !Self.hotZone(of: layout, bulged: true).contains(point) { set(out: false, on: layout) }
-            return
-        }
-        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 && $0.frame.insetBy(dx: 0, dy: -1).contains(point) }),
-              point.y > screen.frame.maxY - screen.safeAreaInsets.top - 1 else { return }
-        let layout = HistoryIslandLayout.make(for: screen)
-        guard Self.hotZone(of: layout, bulged: false).contains(point), !isBusy(),
-              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        set(out: true, on: layout)
-    }
-
-    func set(out: Bool, on layout: HistoryIslandLayout) {
-        self.layout = layout
-        isOut = out
-        run += 1
-        let thisRun = run
-        let panel = self.panel ?? makePanel()
-        self.panel = panel
-        let full = layout.bulgeShape
-        let frame = CGRect(
-            x: layout.surface.midX - full.width / 2 - Self.margin.width,
-            y: layout.surface.maxY - full.height - Self.margin.height,
-            width: full.width + Self.margin.width * 2,
-            height: full.height + Self.margin.height
-        )
-        panel.setFrame(frame, display: false)
-        let start = out ? layout.closedShape : full
-        let end = out ? full : layout.closedShape
-        let paths = IslandMotion.frames(from: start, to: end, kind: .bulge)
-            .map { $0.path(centerX: frame.width / 2, top: frame.height) }
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        CATransaction.setCompletionBlock { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, !out, self.run == thisRun else { return }
-                self.panel?.orderOut(nil)
-            }
-        }
-        shape.contentsScale = panel.backingScaleFactor
-        shape.path = paths.last
-        IslandMotion.play(paths, on: shape, keyPath: "path")
-        CATransaction.commit()
-        panel.orderFrontRegardless()
-    }
-
-    private func makePanel() -> NSPanel {
-        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.isReleasedWhenClosed = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        let view = NSView()
-        view.wantsLayer = true
-        shape.fillColor = NSColor.black.cgColor
-        view.layer?.addSublayer(shape)
-        panel.contentView = view
-        return panel
     }
 }
