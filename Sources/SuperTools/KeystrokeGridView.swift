@@ -6,7 +6,7 @@ import AppKit
 ///
 /// Two things must not be mixed up: a day nobody counted (outline only) and a day
 /// with no typing (plain square).
-final class KeystrokeGridView: NSView, NSViewToolTipOwner {
+final class KeystrokeGridView: NSView {
     /// A full year plus the current week.
     static let weeks = 53
     static let cell: CGFloat = 14
@@ -15,6 +15,7 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
 
     private let emptyFill: NSColor
     private let outline: NSColor
+    private lazy var hover = DayHover(fill: emptyFill, outline: outline)
     private var columns: [[KeystrokeTally.Cell]] = []
     private var calendar = Calendar(identifier: .gregorian)
 
@@ -22,6 +23,9 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
         self.emptyFill = emptyFill
         self.outline = outline
         super.init(frame: NSRect(origin: .zero, size: Self.size))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeInKeyWindow,
+                                                              .mouseEnteredAndExited, .mouseMoved],
+                                       owner: self, userInfo: nil))
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
     }
@@ -39,31 +43,94 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
     func show(_ columns: [[KeystrokeTally.Cell]], calendar: Calendar) {
         self.calendar = calendar
         self.columns = columns
-        removeAllToolTips()
-        for (column, days) in columns.enumerated() {
-            for row in days.indices { addToolTip(slot(column, row), owner: self, userData: nil) }
-        }
         let today = columns.last?.last.map { KeystrokeTally.describe($0, calendar: calendar) } ?? ""
         setAccessibilityLabel("过去一年每天的敲键次数。\(today)")
         needsDisplay = true
-    }
-
-    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
-              userData data: UnsafeMutableRawPointer?) -> String {
-        description(at: point) ?? ""
+        if hover.superview != nil { updateHover() }
     }
 
     func description(at point: NSPoint) -> String? {
-        let column = Int((point.x / Self.pitch).rounded(.down))
-        let row = Int(((point.y - Self.top) / Self.pitch).rounded(.down))
-        guard columns.indices.contains(column), columns[column].indices.contains(row) else { return nil }
-        return KeystrokeTally.describe(columns[column][row], calendar: calendar)
+        Self.hit(at: point, columns: columns).map { KeystrokeTally.describe($0.cell, calendar: calendar) }
     }
 
-    /// The square plus the gap after it, so the pointer never falls in between.
-    private func slot(_ column: Int, _ row: Int) -> NSRect {
-        NSRect(x: CGFloat(column) * Self.pitch, y: Self.top + CGFloat(row) * Self.pitch,
-               width: Self.pitch, height: Self.pitch)
+    private static func square(_ column: Int, _ row: Int) -> NSRect {
+        NSRect(x: CGFloat(column) * pitch, y: top + CGFloat(row) * pitch, width: cell, height: cell)
+    }
+
+    static func hit(at point: NSPoint, columns: [[KeystrokeTally.Cell]]) -> (cell: KeystrokeTally.Cell, rect: NSRect)? {
+        guard NSRect(origin: .zero, size: size).contains(point), point.y >= top else { return nil }
+        let column = Int(point.x / pitch)
+        let row = Int((point.y - top) / pitch)
+        guard columns.indices.contains(column), columns[column].indices.contains(row) else { return nil }
+        // Gaps belong to the preceding day, but the tooltip anchors to the drawn square.
+        return (columns[column][row], square(column, row))
+    }
+
+    /// Screen coordinates, with positive y pointing up.
+    static func hoverFrame(for square: NSRect, size: NSSize, in area: NSRect) -> NSRect {
+        let width = min(size.width, area.width)
+        let height = min(size.height, area.height)
+        let above = square.maxY + 6
+        let y = above + height <= area.maxY ? above : square.minY - 6 - height
+        return NSRect(x: min(max(area.minX, square.midX - width / 2), area.maxX - width),
+                      y: min(max(area.minY, y), area.maxY - height), width: width, height: height)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        hideHover()
+        if let window {
+            NotificationCenter.default.removeObserver(self, name: nil, object: window)
+        }
+        NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        let center = NotificationCenter.default
+        for name in [NSWindow.willCloseNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.willMiniaturizeNotification] {
+            center.addObserver(self, selector: #selector(hideHover), name: name, object: window)
+        }
+        for name in [NSWindow.didMoveNotification, NSWindow.didChangeOcclusionStateNotification] {
+            center.addObserver(self, selector: #selector(updateHover), name: name, object: window)
+        }
+        // Includes momentum scrolling and the scroll view's manual wheel translation.
+        if let clip = enclosingScrollView?.contentView {
+            clip.postsBoundsChangedNotifications = true
+            center.addObserver(self, selector: #selector(updateHover),
+                               name: NSView.boundsDidChangeNotification, object: clip)
+        }
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        hideHover()
+    }
+
+    override func mouseEntered(with event: NSEvent) { updateHover() }
+    override func mouseMoved(with event: NSEvent) { updateHover() }
+    override func mouseExited(with event: NSEvent) { hideHover() }
+
+    @objc private func hideHover() { hover.removeFromSuperview() }
+
+    @objc private func updateHover() {
+        guard let window, window.isKeyWindow, window.isVisible, window.occlusionState.contains(.visible),
+              !isHiddenOrHasHiddenAncestor, let root = window.contentView else { return hideHover() }
+        let mouse = NSEvent.mouseLocation
+        let point = convert(window.convertPoint(fromScreen: mouse), from: nil)
+        guard visibleRect.contains(point), let hit = Self.hit(at: point, columns: columns),
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) else { return hideHover() }
+
+        // A sibling above the page escapes the clip view without opening another window.
+        let area = window.convertToScreen(root.convert(root.bounds, to: nil)).intersection(screen.visibleFrame)
+        guard !area.isEmpty else { return hideHover() }
+        let anchor = window.convertToScreen(convert(hit.rect, to: nil))
+        let text = KeystrokeTally.describe(hit.cell, calendar: calendar)
+        let frame = Self.hoverFrame(for: anchor, size: hover.setText(text), in: area)
+        hover.frame = root.convert(window.convertFromScreen(frame), from: nil)
+        if hover.superview == nil { root.addSubview(hover) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -78,7 +145,7 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
         var labelEnd: CGFloat = 0
         for (column, days) in columns.enumerated() {
             guard let month = months[column] else { continue }
-            let x = slot(column, 0).minX
+            let x = Self.square(column, 0).minX
             // Named where its first full week starts.
             if month != previousMonth, x >= labelEnd, column < Self.weeks - 1 {
                 let label = "\(month)月" as NSString
@@ -87,7 +154,7 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
             }
             previousMonth = month
             for (row, day) in days.enumerated() {
-                Self.drawSquare(at: slot(column, row).origin, cell: day, emptyFill: emptyFill, outline: outline)
+                Self.drawSquare(at: Self.square(column, row).origin, cell: day, emptyFill: emptyFill, outline: outline)
             }
         }
     }
@@ -113,6 +180,45 @@ final class KeystrokeGridView: NSView, NSViewToolTipOwner {
             return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
                            blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
         }
+    }
+}
+
+private final class DayHover: NSView {
+    private let fill: NSColor
+    private let outline: NSColor
+    private let attributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+        .foregroundColor: NSColor.labelColor
+    ]
+    private var text = ""
+
+    init(fill: NSColor, outline: NSColor) {
+        self.fill = fill
+        self.outline = outline
+        super.init(frame: .zero)
+        setAccessibilityElement(false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func setText(_ value: String) -> NSSize {
+        if text != value {
+            text = value
+            needsDisplay = true
+        }
+        let size = (text as NSString).size(withAttributes: attributes)
+        return NSSize(width: ceil(size.width) + 18, height: ceil(size.height) + 10)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+        fill.setFill()
+        path.fill()
+        outline.setStroke()
+        path.stroke()
+        (text as NSString).draw(at: NSPoint(x: 9, y: 5), withAttributes: attributes)
     }
 }
 

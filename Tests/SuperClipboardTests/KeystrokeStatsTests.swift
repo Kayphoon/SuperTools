@@ -144,6 +144,67 @@ struct KeystrokeStatsTests {
         #expect(KeystrokeTally.describe(week[2], calendar: calendar) == "2026年12月22日 周二：没有记录")
     }
 
+    @Test @MainActor func hoverIncludesGapsBetweenDays() throws {
+        let now = Self.date("2026-12-25T15:00:00+08:00") // Friday
+        let columns = KeystrokeTally().grid(weeks: KeystrokeGridView.weeks, today: now, calendar: calendar)
+        let top = KeystrokeGridView.top
+        let pitch = KeystrokeGridView.pitch
+        let side = KeystrokeGridView.cell
+        let size = KeystrokeGridView.size
+        func day(_ x: CGFloat, _ y: CGFloat) -> KeystrokeTally.Cell? {
+            KeystrokeGridView.hit(at: NSPoint(x: x, y: y), columns: columns)?.cell
+        }
+
+        #expect(day(0, top) == columns[0][0])
+        #expect(day(0, size.height - 0.5) == columns[0][6])
+        #expect(day(-0.5, top) == nil)
+        #expect(day(1, top - 0.5) == nil) // month labels
+        #expect(day(side, top) == columns[0][0]) // between columns
+        #expect(day(1, top + side) == columns[0][0]) // between rows
+        #expect(day(0, size.height) == nil)
+        #expect(day(size.width, top) == nil)
+        #expect(day(size.width - 1, top + 6 * pitch) == nil) // tomorrow
+
+        let point = NSPoint(x: size.width - 0.5, y: top + 5 * pitch + side - 0.5)
+        let hit = try #require(KeystrokeGridView.hit(at: point, columns: columns))
+        #expect(hit.cell == columns.last?.last)
+        #expect(hit.rect == NSRect(x: size.width - side, y: top + 5 * pitch, width: side, height: side))
+    }
+
+    @Test @MainActor func hoverDescriptionTracksRefreshedCounts() {
+        let grid = KeystrokeGridView(emptyFill: .clear, outline: .clear)
+        let now = Self.date("2026-12-25T15:00:00+08:00")
+        let point = NSPoint(x: 5, y: KeystrokeGridView.top + 5 * KeystrokeGridView.pitch + 5)
+        var tally = KeystrokeTally()
+        func refresh() -> String? {
+            grid.show(tally.grid(weeks: 1, today: now, calendar: calendar), calendar: calendar)
+            return grid.description(at: point)
+        }
+        #expect(refresh() == "2026年12月25日 周五：没有记录")
+        tally.days["2026-12-25"] = .init(count: 0)
+        #expect(refresh() == "2026年12月25日 周五：0 次")
+        tally.days["2026-12-25"] = .init(count: 8_000)
+        #expect(refresh() == "2026年12月25日 周五：8,000 次")
+    }
+
+    @Test @MainActor func hoverStaysOnTheScreenContainingTheCell() {
+        let screen = NSRect(x: -1440, y: 40, width: 1440, height: 860)
+        let size = NSSize(width: 210, height: 28)
+        let left = NSRect(x: screen.minX, y: screen.minY, width: 14, height: 14)
+        let above = KeystrokeGridView.hoverFrame(for: left, size: size, in: screen)
+        #expect(screen.contains(above))
+        #expect(above.size == size)
+        #expect(above.minX <= left.maxX)
+        #expect(above.minY >= left.maxY)
+
+        let right = NSRect(x: screen.maxX - 14, y: screen.maxY - 14, width: 14, height: 14)
+        let below = KeystrokeGridView.hoverFrame(for: right, size: size, in: screen)
+        #expect(screen.contains(below))
+        #expect(below.size == size)
+        #expect(below.maxX >= right.minX)
+        #expect(below.maxY <= right.minY)
+    }
+
     @Test func summaryCoversTheDaysInTheGraph() throws {
         let now = Self.date("2026-12-25T00:10:00+08:00")
         var tally = KeystrokeTally()
