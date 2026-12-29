@@ -96,26 +96,9 @@ final class Updater {
     var onUpToDate: (() -> Void)?
     var onCheckFailed: ((String) -> Void)?
 
-    private static let repository = "Kayphoon/SuperTools"
-    private static let zipName = "SuperTools-macos-arm64.zip"
+    private nonisolated static let repository = "Kayphoon/SuperTools"
+    private nonisolated static let zipName = "SuperTools-macos-arm64.zip"
     private nonisolated static let bundleIdentifier = "com.supertools.app"
-
-    private struct GitHubRelease: Decodable {
-        struct Asset: Decodable {
-            let name: String
-            let browserDownloadURL: String
-            enum CodingKeys: String, CodingKey {
-                case name
-                case browserDownloadURL = "browser_download_url"
-            }
-        }
-        let tagName: String
-        let assets: [Asset]
-        enum CodingKeys: String, CodingKey {
-            case tagName = "tag_name"
-            case assets
-        }
-    }
 
     private struct PendingRelease {
         let version: String
@@ -212,8 +195,8 @@ final class Updater {
     private func runCheck(userInitiated: Bool) async {
         state = .checking
         do {
-            let release = try await fetchLatestRelease()
-            let remote = VersionCompare.normalized(release.tagName)
+            let tag = try await fetchLatestTag()
+            let remote = VersionCompare.normalized(tag)
             guard remote.range(of: #"^[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil else {
                 throw UpdateError.invalidBundle
             }
@@ -227,13 +210,9 @@ final class Updater {
                 verifyStagedUpdate(app, version: remote)
                 return
             }
-            guard let zip = release.assets.first(where: { $0.name == Self.zipName }),
-                  let checksum = release.assets.first(where: { $0.name == Self.zipName + ".sha256" }) else {
-                throw UpdateError.missingAssets
-            }
             pending = PendingRelease(version: remote,
-                                     zipURL: zip.browserDownloadURL,
-                                     checksumURL: checksum.browserDownloadURL)
+                                     zipURL: Self.assetURL(tag: tag, name: Self.zipName),
+                                     checksumURL: Self.assetURL(tag: tag, name: Self.zipName + ".sha256"))
             if autoDownload {
                 await downloadAndStage()
             } else {
@@ -458,19 +437,55 @@ final class Updater {
 
     // MARK: - Network & process plumbing
 
-    private func fetchLatestRelease() async throws -> GitHubRelease {
-        var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(Self.repository)/releases/latest")!)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    /// Resolves the latest release tag via GitHub's `/releases/latest` web redirect
+    /// instead of `api.github.com`, avoiding the unauthenticated 60 req/hr IP rate
+    /// limit that frequently trips on shared proxy/NAT exit nodes.
+    private func fetchLatestTag() async throws -> String {
+        let latestURL = URL(string: "https://github.com/\(Self.repository)/releases/latest")!
+        var request = URLRequest(url: latestURL, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = "HEAD"
         request.setValue("SuperTools-Updater", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        let (_, response) = try await session.data(for: request, delegate: NoRedirectDelegate())
+        guard let http = response as? HTTPURLResponse else {
             throw UpdateError.processFailed("检查更新")
         }
-        return try JSONDecoder().decode(GitHubRelease.self, from: data)
+        let targetURL: URL?
+        if (300..<400).contains(http.statusCode),
+           let location = http.value(forHTTPHeaderField: "Location") {
+            targetURL = URL(string: location, relativeTo: latestURL)?.absoluteURL
+        } else if http.statusCode == 200 {
+            targetURL = http.url
+        } else {
+            throw UpdateError.processFailed("检查更新")
+        }
+        guard let targetURL, let tag = Self.releaseTag(from: targetURL) else {
+            throw UpdateError.missingAssets
+        }
+        return tag
+    }
+
+    nonisolated static func releaseTag(from url: URL, repository: String = Updater.repository) -> String? {
+        guard url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "github.com" else {
+            return nil
+        }
+        let prefix = "/\(repository)/releases/tag/"
+        let path = url.path
+        guard path.lowercased().hasPrefix(prefix.lowercased()) else { return nil }
+        let tag = String(path.dropFirst(prefix.count))
+        guard !tag.isEmpty, !tag.contains("/") else { return nil }
+        return tag
+    }
+
+    nonisolated static func assetURL(tag: String, name: String, repository: String = Updater.repository) -> String {
+        "https://github.com/\(repository)/releases/download/\(tag)/\(name)"
     }
 
     private func fetchChecksum(_ urlString: String) async throws -> String {
-        let (data, _) = try await session.data(from: URL(string: urlString)!)
+        let (data, response) = try await session.data(from: URL(string: urlString)!)
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 404 { throw UpdateError.missingAssets }
+        guard status == 200 else { throw UpdateError.processFailed("下载校验文件") }
         let text = String(decoding: data, as: UTF8.self)
         guard let hash = text.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" }).first else {
             throw UpdateError.checksumMismatch
@@ -480,7 +495,9 @@ final class Updater {
 
     private func download(_ urlString: String, to destination: URL) async throws {
         let (temporary, response) = try await session.download(from: URL(string: urlString)!)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 404 { throw UpdateError.missingAssets }
+        guard status == 200 else {
             throw UpdateError.processFailed("下载更新")
         }
         try? FileManager.default.removeItem(at: destination)
@@ -508,5 +525,14 @@ final class Updater {
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+    }
+}
+
+private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession,
+                    task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        nil
     }
 }
