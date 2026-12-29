@@ -639,4 +639,93 @@ struct CaptureRedesignTests {
         #expect(!controller.showsSelectionLoupe)
         #expect(controller.pointerLocation == nil)
     }
+
+    // MARK: - Last capture selection shortcut & persistence
+
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suite = "com.supertools.tests.lastSelection.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return (defaults, suite)
+    }
+
+    @Test func testLastSelectionPersistsAcrossLaunchesAndRestoresWithinDesktop() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let display = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let frame = DisplayFrame(frame: display, image: try makeTestImage(width: 2000, height: 1600))
+
+        // First capture confirms a selection and persists it.
+        let first = OverlayWindowController(prepareUI: false, defaults: defaults)
+        let capturedRect = CGRect(x: 120, y: 140, width: 320, height: 220)
+        var capturedCount = 0
+        first.onCapture = { _, _ in capturedCount += 1 }
+        first.seedForTesting(frames: [frame], selection: capturedRect)
+        first.confirm(textOnly: false)
+        #expect(capturedCount == 1)
+        #expect(first.lastSelection == capturedRect)
+
+        // Cancelling a subsequent capture must not erase the persisted rect.
+        first.seedForTesting(frames: [frame], selection: CGRect(x: 10, y: 10, width: 50, height: 50))
+        first.cancel()
+        #expect(first.lastSelection == capturedRect)
+
+        // A fresh controller (simulating app relaunch) loads and restores the saved rect.
+        let relaunched = OverlayWindowController(prepareUI: false, defaults: defaults)
+        relaunched.seedForTesting(frames: [frame])
+        #expect(relaunched.hasLastSelection)
+        #expect(relaunched.preSelectionHintText.contains("R 上次位置"))
+        #expect(relaunched.handleLastSelectionKey())
+        #expect(relaunched.selection == capturedRect)
+        #expect(relaunched.tool == .selection)
+
+        // When the desktop shrinks, restoring clamps to the visible desktop intersection.
+        let smallerDisplay = CGRect(x: 0, y: 0, width: 300, height: 250)
+        let smallerFrame = DisplayFrame(frame: smallerDisplay, image: try makeTestImage(width: 600, height: 500))
+        let clampedController = OverlayWindowController(prepareUI: false, defaults: defaults)
+        clampedController.seedForTesting(frames: [smallerFrame])
+        #expect(clampedController.restoreLastSelection())
+        #expect(clampedController.selection == CGRect(x: 120, y: 140, width: 180, height: 110))
+
+        // When the saved rect is completely off the current desktop (e.g. disconnected display), ignore safely.
+        let detachedDisplay = CGRect(x: 2000, y: 0, width: 1000, height: 800)
+        let detachedFrame = DisplayFrame(frame: detachedDisplay, image: try makeTestImage(width: 2000, height: 1600))
+        let detachedController = OverlayWindowController(prepareUI: false, defaults: defaults)
+        detachedController.seedForTesting(frames: [detachedFrame])
+        #expect(!detachedController.hasLastSelection)
+        #expect(!detachedController.restoreLastSelection())
+        #expect(detachedController.selection.isNull)
+    }
+
+    @Test func testDefaultLastSelectionKeyKeepsRectangleToolWhenSelectionExistsAndCustomKeyReplacesWithUndo() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let display = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let frame = DisplayFrame(frame: display, image: try makeTestImage(width: 2000, height: 1600))
+        let previousRect = CGRect(x: 80, y: 90, width: 260, height: 180)
+        let currentRect = CGRect(x: 420, y: 320, width: 200, height: 150)
+
+        let controller = OverlayWindowController(prepareUI: false, defaults: defaults)
+        controller.onSave = { _ in }
+        controller.seedForTesting(frames: [frame], selection: previousRect)
+        controller.save()
+        #expect(controller.lastSelection == previousRect)
+
+        // Default bare R: with an active selection, R switches to rectangle tool instead of overwriting it.
+        controller.seedForTesting(frames: [frame], selection: currentRect)
+        #expect(!controller.handleLastSelectionKey())
+        #expect(controller.selection == currentRect)
+        #expect(controller.tool == .rectangle)
+
+        // Custom key (e.g. P): replaces the active selection with lastSelection and pushes an undo snapshot.
+        controller.lastSelectionKey = ActionKey(keyCode: 35, modifiers: 0) // P
+        controller.tool = .selection
+        #expect(controller.handleLastSelectionKey())
+        #expect(controller.selection == previousRect)
+        #expect(controller.canUndo)
+        controller.undo()
+        #expect(controller.selection == currentRect)
+    }
 }

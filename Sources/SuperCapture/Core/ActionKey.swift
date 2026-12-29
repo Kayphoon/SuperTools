@@ -14,6 +14,7 @@ public struct ActionKey: Codable, Hashable {
 
     public static let imageDefault = ActionKey(keyCode: 49, modifiers: 0) // Space
     public static let textDefault = ActionKey(keyCode: 36, modifiers: 0)  // Return
+    public static let lastSelectionDefault = ActionKey(keyCode: 15, modifiers: 0) // R
 
     /// Key codes that only exist to modify other keys.
     private static let modifierKeyCodes: Set<Int> = [55, 56, 57, 58, 59, 60, 61, 62, 63]

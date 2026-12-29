@@ -1170,6 +1170,10 @@ final class CanvasView: NSView {
             coordinator.refresh()
             return
         }
+        if coordinator.lastSelectionKey.matches(event) {
+            coordinator.handleLastSelectionKey()
+            return
+        }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "c" where command: coordinator.confirm(textOnly: true)
         case "z" where command: coordinator.undo()

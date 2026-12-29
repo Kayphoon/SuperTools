@@ -160,6 +160,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             overlay.onError = { [weak self] error in self?.show(error) }
             overlay.imageKey = settings.imageKey
             overlay.textKey = settings.textKey
+            overlay.lastSelectionKey = settings.lastSelectionKey
             self.overlay = overlay
             let history = HistoryPanel(store: store, monitor: monitor)
             history.onNotice = { [weak self] message in self?.announce(message) }
@@ -372,6 +373,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settings.imagePersistenceEnabled = store.imagePersistenceEnabled
         overlay?.imageKey = settings.imageKey
         overlay?.textKey = settings.textKey
+        overlay?.lastSelectionKey = settings.lastSelectionKey
         history?.pasteOnSelect = settings.pasteOnSelect
         history?.imageKey = settings.imageKey
         history?.textKey = settings.textKey

@@ -838,6 +838,37 @@ struct ClipboardTests {
         var settings = NativeSettings()
         settings.textKey = settings.imageKey
         #expect(throws: (any Error).self) { try settings.validate() }
+
+        var dupWithImage = NativeSettings()
+        dupWithImage.lastSelectionKey = dupWithImage.imageKey
+        #expect(throws: (any Error).self) { try dupWithImage.validate() }
+
+        var dupWithText = NativeSettings()
+        dupWithText.lastSelectionKey = dupWithText.textKey
+        #expect(throws: (any Error).self) { try dupWithText.validate() }
+    }
+
+    @Test func testLastSelectionKeyDefaultsToRPersistsAndAvoidsLegacyConflict() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        let store = SettingsStore(fileURL: directory.appendingPathComponent("settings.json"))
+
+        let defaults = try store.load()
+        #expect(defaults.lastSelectionKey == .lastSelectionDefault)
+        #expect(defaults.lastSelectionKey.keyCode == 15)
+        #expect(defaults.lastSelectionKey.modifiers == 0)
+
+        var custom = NativeSettings()
+        custom.lastSelectionKey = ActionKey(keyCode: 35, modifiers: 0) // P
+        try store.save(custom)
+        #expect(try store.load().lastSelectionKey == ActionKey(keyCode: 35, modifiers: 0))
+
+        // Older settings.json where imageKey happened to be bound to R must still decode validly.
+        let legacyConflict = #"{"imageKey":{"keyCode":15,"modifiers":0},"textKey":{"keyCode":36,"modifiers":0}}"#
+        let decoded = try JSONDecoder().decode(NativeSettings.self, from: Data(legacyConflict.utf8))
+        try decoded.validate()
+        #expect(decoded.lastSelectionKey != decoded.imageKey)
+        #expect(decoded.lastSelectionKey != decoded.textKey)
     }
 
     @Test func testHideMenuBarIconDefaultsOffAndPersists() throws {
@@ -863,6 +894,7 @@ struct ClipboardTests {
         #expect(decoded.imagePersistenceEnabled)
         #expect(decoded.imageKey == .imageDefault)
         #expect(decoded.textKey == .textDefault)
+        #expect(decoded.lastSelectionKey == .lastSelectionDefault)
     }
 
     @Test func testVersionCompareOrdersDottedVersionsNumerically() {

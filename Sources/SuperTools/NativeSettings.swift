@@ -122,6 +122,7 @@ struct NativeSettings: Codable, Equatable {
     var clipboardHistoryLimit = ClipboardLimits.defaultLimit
     var imageKey: ActionKey = .imageDefault
     var textKey: ActionKey = .textDefault
+    var lastSelectionKey: ActionKey = .lastSelectionDefault
     /// Paste the selected history entry straight into the app the panel was opened
     /// from. Needs Accessibility; without the grant the entry is only copied.
     var pasteOnSelect = true
@@ -157,8 +158,11 @@ struct NativeSettings: Codable, Equatable {
         try historyShortcut.validate()
         try imageKey.validate()
         try textKey.validate()
+        try lastSelectionKey.validate()
         guard captureShortcut != historyShortcut else { throw NativeSettingsError.duplicateShortcuts }
-        guard imageKey != textKey else { throw NativeSettingsError.duplicateActionKeys }
+        guard Set([imageKey, textKey, lastSelectionKey]).count == 3 else {
+            throw NativeSettingsError.duplicateActionKeys
+        }
     }
 
     // New fields must stay optional so a settings.json written by an older build
@@ -166,8 +170,8 @@ struct NativeSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case captureShortcut, historyShortcut, imagePersistenceEnabled,
              clipboardLimitMode, clipboardStorageLimitMB, clipboardHistoryLimit,
-             imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates,
-             keystrokeStatsEnabled, hideProtectionOverride
+             imageKey, textKey, lastSelectionKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon,
+             autoCheckUpdates, autoDownloadUpdates, keystrokeStatsEnabled, hideProtectionOverride
     }
 
     init() {}
@@ -180,6 +184,7 @@ struct NativeSettings: Codable, Equatable {
          clipboardHistoryLimit: Int = ClipboardLimits.defaultLimit,
          imageKey: ActionKey = .imageDefault,
          textKey: ActionKey = .textDefault,
+         lastSelectionKey: ActionKey = .lastSelectionDefault,
          pasteOnSelect: Bool = true,
          keepMenusOpen: Bool = false,
          hideMenuBarIcon: Bool = false,
@@ -195,6 +200,7 @@ struct NativeSettings: Codable, Equatable {
         self.clipboardHistoryLimit = ClipboardLimits.clamped(clipboardHistoryLimit)
         self.imageKey = imageKey
         self.textKey = textKey
+        self.lastSelectionKey = lastSelectionKey
         self.pasteOnSelect = pasteOnSelect
         self.keepMenusOpen = keepMenusOpen
         self.hideMenuBarIcon = hideMenuBarIcon
@@ -226,8 +232,20 @@ struct NativeSettings: Codable, Equatable {
         // When only one key is given, the other must not default to the same key.
         let decodedImageKey = try container.decodeIfPresent(ActionKey.self, forKey: .imageKey)
         let decodedTextKey = try container.decodeIfPresent(ActionKey.self, forKey: .textKey)
+        let decodedLastSelectionKey = try container.decodeIfPresent(ActionKey.self, forKey: .lastSelectionKey)
         imageKey = decodedImageKey ?? (decodedTextKey == .imageDefault ? .textDefault : .imageDefault)
         textKey = decodedTextKey ?? (decodedImageKey == .textDefault ? .imageDefault : .textDefault)
+        if let decodedLastSelectionKey {
+            lastSelectionKey = decodedLastSelectionKey
+        } else {
+            let used: Set<ActionKey> = [imageKey, textKey]
+            let candidates: [ActionKey] = [
+                .lastSelectionDefault,
+                ActionKey(keyCode: 35, modifiers: 0), // P
+                ActionKey(keyCode: 48, modifiers: 0)  // Tab
+            ]
+            lastSelectionKey = candidates.first { !used.contains($0) } ?? .lastSelectionDefault
+        }
         pasteOnSelect = try container.decodeIfPresent(Bool.self, forKey: .pasteOnSelect) ?? true
         keepMenusOpen = try container.decodeIfPresent(Bool.self, forKey: .keepMenusOpen) ?? false
         hideMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? false
@@ -356,7 +374,7 @@ enum NativeSettingsError: LocalizedError {
         case .invalidRequest: return "设置请求无效。请使用正整数作为请求编号，并指定受支持的操作。"
         case .invalidShortcut: return "请使用 0 到 127 范围内的键码，并至少按住 ⌘、⌥ 或 ⌃ 中的一个键（F1–F20 功能键可单独使用）。仅支持 ⌘、⇧、⌥ 和 ⌃ 修饰键。"
         case .duplicateShortcuts: return "截图和剪贴板历史不能使用同一组快捷键。"
-        case .duplicateActionKeys: return "「复制图片」和「识别文字」不能是同一个键。"
+        case .duplicateActionKeys: return "「复制图片」、「识别文字」和「上次截图位置」不能是同一个键。"
         case .lineTooLong: return "设置请求超过单行 8192 字节的上限。"
         case .unavailable: return "剪贴板历史暂不可用。"
         }
