@@ -629,9 +629,12 @@ public final class OverlayWindowController {
 
     func confirm(textOnly: Bool) {
         guard isPresented, !frames.isEmpty, gesture == nil else { return }
+        // Before the first click, the highlighted window is the only visible target.
+        let target = selection.isNull ? hoverWindow : selection
+        guard !target.isNull else { return }
         scrollCaptureWarningPending = false
         do {
-            let image = try AnnotationRenderer.render(frames: frames, selection: selection, annotations: annotations)
+            let image = try AnnotationRenderer.render(frames: frames, selection: target, annotations: annotations)
             cancel()
             onCapture?(image, textOnly)
         } catch {
