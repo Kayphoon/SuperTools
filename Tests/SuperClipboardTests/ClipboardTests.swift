@@ -848,27 +848,76 @@ struct ClipboardTests {
         #expect(throws: (any Error).self) { try dupWithText.validate() }
     }
 
-    @Test func testLastSelectionKeyDefaultsToRPersistsAndAvoidsLegacyConflict() throws {
+    @Test func testLastSelectionKeyDefaultsToShiftRAndAvoidsLegacyConflicts() throws {
+        let defaults = NativeSettings()
+        #expect(defaults.lastSelectionKey == ActionKey(keyCode: 15, modifiers: 512))
+        try defaults.validate()
+
+        // Existing confirm keys win, even when they occupy both the new
+        // default and the first fallback. The old P fallback is a tool key.
+        let legacy = #"{"imageKey":{"keyCode":15,"modifiers":512},"textKey":{"keyCode":48,"modifiers":0}}"#
+        let decoded = try JSONDecoder().decode(NativeSettings.self, from: Data(legacy.utf8))
+        try decoded.validate()
+        #expect(decoded.imageKey == .lastSelectionDefault)
+        #expect(decoded.textKey == ActionKey(keyCode: 48, modifiers: 0))
+        #expect(decoded.lastSelectionKey == ActionKey(keyCode: 5, modifiers: 512))
+    }
+
+    @Test func testLastSelectionKeyMigratesOnceAndPreservesCustomizations() throws {
         let directory = temporaryDirectory()
         defer { cleanup(directory) }
-        let store = SettingsStore(fileURL: directory.appendingPathComponent("settings.json"))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = SettingsStore(directory: directory)
 
-        let defaults = try store.load()
-        #expect(defaults.lastSelectionKey == .lastSelectionDefault)
-        #expect(defaults.lastSelectionKey.keyCode == 15)
-        #expect(defaults.lastSelectionKey.modifiers == 0)
+        func loadRevisionOne(_ keyCode: Int) throws -> NativeSettings {
+            let old = """
+            {"defaultsRevision":1,"lastSelectionKey":{"keyCode":\(keyCode),"modifiers":0},
+             "imageKey":{"keyCode":36,"modifiers":0},"textKey":{"keyCode":49,"modifiers":0},"pasteOnSelect":false}
+            """
+            try Data(old.utf8).write(to: store.fileURL)
+            return try store.load()
+        }
 
-        var custom = NativeSettings()
-        custom.lastSelectionKey = ActionKey(keyCode: 35, modifiers: 0) // P
-        try store.save(custom)
-        #expect(try store.load().lastSelectionKey == ActionKey(keyCode: 35, modifiers: 0))
+        var migrated = try loadRevisionOne(15)
+        #expect(migrated.lastSelectionKey == .lastSelectionDefault)
+        #expect(migrated.imageKey == .textDefault)
+        #expect(migrated.textKey == .imageDefault)
+        #expect(!migrated.pasteOnSelect)
+        #expect(try loadRevisionOne(35).lastSelectionKey == .lastSelectionDefault) // P
+        #expect(try loadRevisionOne(48).lastSelectionKey == ActionKey(keyCode: 48, modifiers: 0))
 
-        // Older settings.json where imageKey happened to be bound to R must still decode validly.
-        let legacyConflict = #"{"imageKey":{"keyCode":15,"modifiers":0},"textKey":{"keyCode":36,"modifiers":0}}"#
-        let decoded = try JSONDecoder().decode(NativeSettings.self, from: Data(legacyConflict.utf8))
-        try decoded.validate()
-        #expect(decoded.lastSelectionKey != decoded.imageKey)
-        #expect(decoded.lastSelectionKey != decoded.textKey)
+        // Explicitly recording bare R after the migration is supported.
+        migrated.lastSelectionKey = .rectangleKey
+        try store.save(migrated)
+        #expect(try store.load() == migrated)
+        try store.save(store.load())
+        #expect(try store.load() == migrated)
+    }
+
+    @Test func testLastSelectionKeyRejectsCaptureCommandsAndToolKeys() throws {
+        let reserved: [ActionKey] = [
+            ActionKey(keyCode: 1, modifiers: 256),  // ⌘S
+            ActionKey(keyCode: 8, modifiers: 256),  // ⌘C
+            ActionKey(keyCode: 6, modifiers: 256),  // ⌘Z
+            ActionKey(keyCode: 36, modifiers: 512), // ⇧↵
+            ActionKey(keyCode: 76, modifiers: 512), // ⇧ keypad Enter
+            ActionKey(keyCode: 76, modifiers: 0),
+            .imageDefault, .textDefault
+        ]
+        for key in reserved {
+            let settings = NativeSettings(lastSelectionKey: key)
+            #expect(throws: NativeSettingsError.self) { try settings.validate() }
+        }
+        for code in [46, 37, 9, 35, 17] { // M, L, V, P, T
+            for modifiers in [0, 512] {
+                let settings = NativeSettings(lastSelectionKey: ActionKey(keyCode: code, modifiers: modifiers))
+                #expect(throws: NativeSettingsError.self) { try settings.validate() }
+            }
+        }
+        let custom = NativeSettings(imageKey: ActionKey(keyCode: 76, modifiers: 2048),
+                                    lastSelectionKey: ActionKey(keyCode: 36, modifiers: 2048))
+        #expect(throws: NativeSettingsError.self) { try custom.validate() }
+        try NativeSettings(lastSelectionKey: .rectangleKey).validate()
     }
 
     @Test func testHideMenuBarIconDefaultsOffAndPersists() throws {

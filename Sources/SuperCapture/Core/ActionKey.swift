@@ -14,7 +14,8 @@ public struct ActionKey: Codable, Hashable {
 
     public static let imageDefault = ActionKey(keyCode: 49, modifiers: 0) // Space
     public static let textDefault = ActionKey(keyCode: 36, modifiers: 0)  // Return
-    public static let lastSelectionDefault = ActionKey(keyCode: 15, modifiers: 0) // R
+    public static let lastSelectionDefault = ActionKey(keyCode: 15, modifiers: 512) // ⇧R
+    public static let rectangleKey = ActionKey(keyCode: 15, modifiers: 0) // R
 
     /// Key codes that only exist to modify other keys.
     private static let modifierKeyCodes: Set<Int> = [55, 56, 57, 58, 59, 60, 61, 62, 63]
@@ -41,18 +42,30 @@ public struct ActionKey: Codable, Hashable {
         }
     }
 
+    private var isReturn: Bool { keyCode == 36 || keyCode == 76 }
+
+    public func conflicts(with other: ActionKey) -> Bool {
+        modifiers == other.modifiers && (keyCode == other.keyCode || (isReturn && other.isReturn))
+    }
+
     public func matches(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags
-        var bits = 0
-        if flags.contains(.command) { bits |= 256 }
-        if flags.contains(.shift) { bits |= 512 }
-        if flags.contains(.option) { bits |= 2048 }
-        if flags.contains(.control) { bits |= 4096 }
-        guard bits == modifiers else { return false }
-        let pressed = Int(event.keyCode)
-        if pressed == keyCode { return true }
-        // Return and keypad Enter are the same physical intention.
-        return (keyCode == 36 && pressed == 76) || (keyCode == 76 && pressed == 36)
+        conflicts(with: ActionKey(keyCode: Int(event.keyCode), modifierFlags: event.modifierFlags))
+    }
+
+    /// Shared by settings, Carbon registration and the local canvas. Return
+    /// and keypad Enter must have the same precedence on all three paths.
+    public func canRestoreSelection(imageKey: ActionKey, textKey: ActionKey) -> Bool {
+        guard (try? validate()) != nil, !conflicts(with: imageKey), !conflicts(with: textKey),
+              keyCode != 53, !(123...126).contains(keyCode) else { return false }
+        if isReturn && (modifiers == 0 || modifiers & 512 != 0) { return false }
+        if self == .imageDefault || (keyCode == 1 && modifiers == 256) { return false } // Space, ⌘S
+        if modifiers & 256 != 0 { return keyCode != 8 && keyCode != 6 } // ⌘C, ⌘Z
+        // Bare R is an explicit opt-in shared with the rectangle tool.
+        // Reserve both cases of M/L/V/P/T, palette keys 1–4 and line widths [ ].
+        if modifiers == 0 || modifiers == 512 {
+            return ![46, 37, 9, 35, 17, 18, 19, 20, 21, 33, 30].contains(keyCode)
+        }
+        return true
     }
 
     public var displayString: String {

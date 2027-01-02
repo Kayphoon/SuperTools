@@ -5,7 +5,7 @@ import Carbon
 ///
 /// The overlay never activates the app — activation is what made Stage
 /// Manager animate a full app switch on every capture — so the keys that
-/// must always work (Escape and the two confirm keys) are not left to
+/// must always work (cancel, confirm, save and restore) are not left to
 /// panel key routing alone: they are also registered as Carbon hotkeys
 /// for the duration of a session. Carbon delivers them no matter which
 /// app is active and consumes them before any other handler sees them,
@@ -42,7 +42,8 @@ final class SessionHotKeys {
             let result = GetEventParameter(event, EventParamName(kEventParamDirectObject),
                                            EventParamType(typeEventHotKeyID), nil,
                                            MemoryLayout<EventHotKeyID>.size, nil, &identifier)
-            guard result == noErr, let action = Action(rawValue: identifier.id) else {
+            guard result == noErr, identifier.signature == 0x53544F4C,
+                  let action = Action(rawValue: identifier.id) else {
                 return OSStatus(eventNotHandledErr)
             }
             let keys = Unmanaged<SessionHotKeys>.fromOpaque(userData).takeUnretainedValue()

@@ -160,9 +160,26 @@ struct NativeSettings: Codable, Equatable {
         try textKey.validate()
         try lastSelectionKey.validate()
         guard captureShortcut != historyShortcut else { throw NativeSettingsError.duplicateShortcuts }
-        guard Set([imageKey, textKey, lastSelectionKey]).count == 3 else {
+        guard !imageKey.conflicts(with: textKey), !lastSelectionKey.conflicts(with: imageKey),
+              !lastSelectionKey.conflicts(with: textKey) else {
             throw NativeSettingsError.duplicateActionKeys
         }
+        guard lastSelectionKey.canRestoreSelection(imageKey: imageKey, textKey: textKey) else {
+            throw NativeSettingsError.reservedCaptureKey
+        }
+    }
+
+    /// A legacy confirmation key may already use ⇧R. Three distinct, non-tool
+    /// shortcuts leave at least one choice free even with both keys customized.
+    fileprivate mutating func resetLastSelectionKey() {
+        let candidates: [ActionKey] = [
+            .lastSelectionDefault,
+            ActionKey(keyCode: 48, modifiers: 0),  // Tab
+            ActionKey(keyCode: 5, modifiers: 512)  // ⇧G
+        ]
+        lastSelectionKey = candidates.first {
+            $0.canRestoreSelection(imageKey: imageKey, textKey: textKey)
+        } ?? .lastSelectionDefault
     }
 
     // New fields must stay optional so a settings.json written by an older build
@@ -234,17 +251,11 @@ struct NativeSettings: Codable, Equatable {
         let decodedTextKey = try container.decodeIfPresent(ActionKey.self, forKey: .textKey)
         let decodedLastSelectionKey = try container.decodeIfPresent(ActionKey.self, forKey: .lastSelectionKey)
         imageKey = decodedImageKey ?? (decodedTextKey == .imageDefault ? .textDefault : .imageDefault)
-        textKey = decodedTextKey ?? (decodedImageKey == .textDefault ? .imageDefault : .textDefault)
+        textKey = decodedTextKey ?? (decodedImageKey?.conflicts(with: .textDefault) == true ? .imageDefault : .textDefault)
         if let decodedLastSelectionKey {
             lastSelectionKey = decodedLastSelectionKey
         } else {
-            let used: Set<ActionKey> = [imageKey, textKey]
-            let candidates: [ActionKey] = [
-                .lastSelectionDefault,
-                ActionKey(keyCode: 35, modifiers: 0), // P
-                ActionKey(keyCode: 48, modifiers: 0)  // Tab
-            ]
-            lastSelectionKey = candidates.first { !used.contains($0) } ?? .lastSelectionDefault
+            resetLastSelectionKey()
         }
         pasteOnSelect = try container.decodeIfPresent(Bool.self, forKey: .pasteOnSelect) ?? true
         keepMenusOpen = try container.decodeIfPresent(Bool.self, forKey: .keepMenusOpen) ?? false
@@ -266,7 +277,8 @@ struct NativeSettings: Codable, Equatable {
 private struct StoredSettings: Codable {
     /// 1: Space copies the image and Return the text (was the reverse), and
     /// picking a history entry pastes it (was copy only).
-    static let currentDefaultsRevision = 1
+    /// 2: ⇧R restores the previous capture. Bare R is the rectangle tool.
+    static let currentDefaultsRevision = 2
 
     private enum CodingKeys: String, CodingKey { case defaultsRevision }
 
@@ -287,6 +299,13 @@ private struct StoredSettings: Codable {
                 settings.textKey = .textDefault
             }
             settings.pasteOnSelect = true
+        }
+        if revision < 2,
+           settings.lastSelectionKey == .rectangleKey ||
+           !settings.lastSelectionKey.canRestoreSelection(imageKey: settings.imageKey, textKey: settings.textKey) {
+            // Early builds saved bare R by default and could fall back to P,
+            // now reserved for tools. Preserve any other usable customization.
+            settings.resetLastSelectionKey()
         }
     }
 
@@ -365,12 +384,13 @@ struct NativeResponse: Encodable {
 }
 
 enum NativeSettingsError: LocalizedError {
-    case reservedMenuShortcut
+    case reservedMenuShortcut, reservedCaptureKey
     case invalidRequest, invalidShortcut, duplicateShortcuts, duplicateActionKeys, lineTooLong, unavailable
 
     var errorDescription: String? {
         switch self {
         case .reservedMenuShortcut: return "⌘Q 和 ⌘, 已用于退出和偏好设置，请换一组快捷键。"
+        case .reservedCaptureKey: return "该按键已用于截图操作，请避开保存、取字、撤销和工具键。"
         case .invalidRequest: return "设置请求无效。请使用正整数作为请求编号，并指定受支持的操作。"
         case .invalidShortcut: return "请使用 0 到 127 范围内的键码，并至少按住 ⌘、⌥ 或 ⌃ 中的一个键（F1–F20 功能键可单独使用）。仅支持 ⌘、⇧、⌥ 和 ⌃ 修饰键。"
         case .duplicateShortcuts: return "截图和剪贴板历史不能使用同一组快捷键。"

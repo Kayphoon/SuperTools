@@ -910,7 +910,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
                    button: recordHistoryButton, action: #selector(recordHistoryShortcut))
         ])
         let actions = card(rows: [
-            keyRow(label: "截图时 · 上次位置", footnote: "默认 R，进入截图后按此键恢复上次选区位置；已有选区时默认 R 仍用于矩形标注。",
+            keyRow(label: "截图时 · 上次位置", footnote: "默认 ⇧R 上次位置，截图时可反复恢复。若改为 R，仅在无选区时恢复，有选区时画矩形。",
                    value: lastSelectionKeyValueLabel, button: recordLastSelectionKeyButton, action: #selector(recordLastSelectionKey)),
             keyRow(label: "截图后 · 复制图片", footnote: "默认空格，双击选区效果相同；在剪贴板历史里按它选用原内容。",
                    value: imageKeyValueLabel, button: recordImageKeyButton, action: #selector(recordImageKey)),
@@ -1876,7 +1876,10 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
                         }
                     }
                     self.stopRecording()
-                    self.applyUpdatedSettings(updated, message: "按键已更新")
+                    let sharedRectangleKey = activeTarget == .lastSelectionKey && updated.lastSelectionKey == .rectangleKey
+                    self.applyUpdatedSettings(updated, message: sharedRectangleKey
+                        ? "已设为 R，未框选时恢复上次位置，已有选区时切换为矩形标注。"
+                        : "按键已更新")
                 } catch {
                     self.statusLabel.textColor = .systemRed
                     self.statusLabel.stringValue = error.localizedDescription

@@ -1160,7 +1160,7 @@ final class CanvasView: NSView {
             coordinator.save()
             return
         }
-        if coordinator.textKey.matches(event) || (event.keyCode == 36 && event.modifierFlags.contains(.shift)) {
+        if coordinator.textKey.matches(event) || ([36, 76].contains(event.keyCode) && event.modifierFlags.contains(.shift)) {
             coordinator.confirm(textOnly: true)
             coordinator.refresh()
             return
@@ -1170,7 +1170,7 @@ final class CanvasView: NSView {
             coordinator.refresh()
             return
         }
-        if coordinator.lastSelectionKey.matches(event) {
+        if coordinator.matchesRestoreKey(event) {
             coordinator.handleLastSelectionKey()
             return
         }

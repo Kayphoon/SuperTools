@@ -145,7 +145,9 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             store.onError = { [weak self] error in self?.show(error) }
             monitor.onError = { [weak self] error in self?.show(error) }
             let overlay = OverlayWindowController()
-            overlay.onSave = { [weak self] image in self?.savePNG(image) }
+            overlay.onSaveWithCompletion = { [weak self] image, didSave in
+                self?.savePNG(image, didSave: didSave)
+            }
             overlay.onCapture = { [weak self] image, textOnly in self?.captured(image, textOnly: textOnly) }
             overlay.onGrabCompleted = { [weak self] in
                 // Dismiss the status menu only after the grab has frozen it into
@@ -884,7 +886,7 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    private func savePNG(_ image: CGImage) {
+    private func savePNG(_ image: CGImage, didSave: (@MainActor () -> Void)? = nil) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         let timestamp = DateFormatter()
@@ -899,12 +901,15 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     try await Task.detached(priority: .userInitiated) {
                         try ImageDiskCache.pngData(image).write(to: url, options: .atomic)
                     }.value
+                    didSave?()
                     guard let self, self.ocrSequence == sequence else { return }
                     self.announce("PNG 已保存")
                 } catch {
                     guard let self, self.ocrSequence == sequence else { return }
                     self.notice.showRecoverableNotice(title: "PNG 保存失败", message: error.localizedDescription, tone: .error,
-                        action: .init(title: "重试", symbolName: "arrow.clockwise") { [weak self] in self?.savePNG(image) })
+                        action: .init(title: "重试", symbolName: "arrow.clockwise") { [weak self] in
+                            self?.savePNG(image, didSave: didSave)
+                        })
                 }
             }
         }

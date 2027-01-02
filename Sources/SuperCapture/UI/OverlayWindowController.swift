@@ -12,6 +12,8 @@ public final class OverlayWindowController {
     struct SelectionSnapshot {
         let selection: CGRect
         let annotations: [CaptureAnnotation]
+        // Only strokes added after this operation should be undone before it.
+        let retainedAnnotationCount: Int
     }
     private enum Gesture {
         case create(CGPoint), move(CGPoint, CGRect), resize(ResizeHandle, CGRect), annotate(CGPoint)
@@ -123,10 +125,15 @@ public final class OverlayWindowController {
         return CGRect(x: values[0], y: values[1], width: values[2], height: values[3])
     }
 
-    private func saveLastSelection(_ rect: CGRect) {
-        guard !rect.isNull, rect.origin.x.isFinite, rect.origin.y.isFinite,
+    // An asynchronous save can finish after a newer capture was confirmed.
+    private var lastCompletedGeneration = -1
+
+    private func saveLastSelection(_ rect: CGRect, from session: Int) {
+        guard session > lastCompletedGeneration,
+              !rect.isNull, rect.origin.x.isFinite, rect.origin.y.isFinite,
               rect.width.isFinite, rect.height.isFinite,
               rect.width >= 1, rect.height >= 1 else { return }
+        lastCompletedGeneration = session
         lastSelection = rect
         defaults.set([Double(rect.origin.x), Double(rect.origin.y),
                       Double(rect.size.width), Double(rect.size.height)],
@@ -135,7 +142,7 @@ public final class OverlayWindowController {
 
     /// Confirmation keys, configured by the host and read only while the overlay
     /// owns the keyboard. Defaults: Space copies the image, Return copies OCR text,
-    /// R restores the previous capture's selection before a new selection is made.
+    /// ⇧R restores the previous selection throughout the overlay session.
     public var imageKey = ActionKey.imageDefault
     public var textKey = ActionKey.textDefault
     public var lastSelectionKey = ActionKey.lastSelectionDefault
@@ -177,11 +184,16 @@ public final class OverlayWindowController {
     var visibleAnnotations: [CaptureAnnotation] { annotations + (pendingAnnotation.map { [$0] } ?? []) }
     var canUndo: Bool { !annotations.isEmpty || !undoSnapshots.isEmpty }
     var hasRestorableSelection: Bool { selection.isNull && !undoSnapshots.isEmpty }
-    var hasLastSelection: Bool {
-        guard !lastSelection.isNull else { return false }
-        if frames.isEmpty { return true }
-        let clamped = lastSelection.intersection(desktop)
-        return !clamped.isNull && clamped.width >= 1 && clamped.height >= 1
+    private var restoredSelection: CGRect? {
+        SelectionGeometry.restored(lastSelection, on: frames.map(\.frame))
+    }
+    var hasLastSelection: Bool { restoredSelection != nil }
+    private var restoreKeyEnabled: Bool {
+        isPresented && scrollCapture == nil &&
+            lastSelectionKey.canRestoreSelection(imageKey: imageKey, textKey: textKey)
+    }
+    func matchesRestoreKey(_ event: NSEvent) -> Bool {
+        restoreKeyEnabled && lastSelectionKey.matches(event)
     }
     var hasMosaicAnnotation: Bool { annotations.contains { $0.kind == .mosaic } }
     var scrollCaptureWarningText: String? {
@@ -195,7 +207,7 @@ public final class OverlayWindowController {
     var preSelectionHintText: String {
         if isPresented && frames.isEmpty { return "正在读取屏幕 · Esc 取消" }
         if hasRestorableSelection { return "单击选窗口 · 拖动框选 · ⌘Z 恢复上次选区" }
-        if hasLastSelection {
+        if restoreKeyEnabled && hasLastSelection {
             let key = lastSelectionKey.displayString
             return hoverWindow.isNull
                 ? "拖动框选 · \(key) 上次位置 · Esc 取消"
@@ -226,8 +238,10 @@ public final class OverlayWindowController {
     /// Lets the app dismiss its own open status menu once it is frozen into the
     /// captured frames instead of closing it before the grab.
     public var onGrabCompleted: (() -> Void)?
-    /// Called when the user triggers Save (`⌘S` or the toolbar "保存" button).
-    /// When unset, the overlay falls back to a local PNG `NSSavePanel`.
+    /// The host invokes the completion on the main actor only after writing the file.
+    public var onSaveWithCompletion: ((CGImage, @escaping @MainActor () -> Void) -> Void)?
+    /// Legacy delivery-only callback. Without proof of a successful write, the
+    /// previous selection stays intact. With neither callback we use NSSavePanel.
     public var onSave: ((CGImage) -> Void)?
     public var onError: ((Error) -> Void)?
 
@@ -261,7 +275,7 @@ public final class OverlayWindowController {
                 guard let self, self.isPresented else { return false }
                 let isOurPanel = event.window.map { window in self.panels.contains { $0 === window } } ?? false
                 Diagnostics.log("overlay: keyDown \(event.keyCode) window=OURS:\(isOurPanel) active=\(NSApp.isActive)")
-                let allowTab = self.lastSelectionKey.matches(event)
+                let allowTab = self.matchesRestoreKey(event)
                     || self.imageKey.matches(event)
                     || self.textKey.matches(event)
                 guard (event.keyCode != 48 || allowTab), isOurPanel,
@@ -415,22 +429,26 @@ public final class OverlayWindowController {
     /// Escape cancels, the confirm keys finish — during a scroll session
     /// they drive the session instead. Registered for the session only
     /// and dropped in `cancel()`, which every exit path runs.
-    private func registerSessionKeys() {
+    var sessionKeyBindings: [(action: SessionHotKeys.Action, keyCode: Int, modifiers: Int)] {
+        guard isPresented else { return [] }
         var keys: [(action: SessionHotKeys.Action, keyCode: Int, modifiers: Int)] = [
             (.escape, 53, 0),
             (.save, 1, 256), // Command+S takes precedence over custom confirmation keys.
-            (.confirmText, 36, 512) // Shift+Return, the always-available text confirm
+            (.confirmText, 36, 512), (.confirmText, 76, 512) // ⇧Return and ⇧Enter
         ]
-        keys.append((.confirmText, textKey.keyCode, textKey.modifiers))
-        keys.append((.confirmImage, imageKey.keyCode, imageKey.modifiers))
-        keys.append((.lastSelection, lastSelectionKey.keyCode, lastSelectionKey.modifiers))
-        // Return and keypad Enter are interchangeable confirm keys.
-        if textKey.keyCode == 36 { keys.append((.confirmText, 76, textKey.modifiers)) }
-        if textKey.keyCode == 76 { keys.append((.confirmText, 36, textKey.modifiers)) }
-        if imageKey.keyCode == 36 { keys.append((.confirmImage, 76, imageKey.modifiers)) }
-        if imageKey.keyCode == 76 { keys.append((.confirmImage, 36, imageKey.modifiers)) }
-        if lastSelectionKey.keyCode == 36 { keys.append((.lastSelection, 76, lastSelectionKey.modifiers)) }
-        if lastSelectionKey.keyCode == 76 { keys.append((.lastSelection, 36, lastSelectionKey.modifiers)) }
+        func append(_ action: SessionHotKeys.Action, _ key: ActionKey) {
+            keys.append((action, key.keyCode, key.modifiers))
+            if key.keyCode == 36 || key.keyCode == 76 {
+                keys.append((action, key.keyCode == 36 ? 76 : 36, key.modifiers))
+            }
+        }
+        append(.confirmText, textKey)
+        append(.confirmImage, imageKey)
+        if restoreKeyEnabled && hasLastSelection { append(.lastSelection, lastSelectionKey) }
+        return keys
+    }
+
+    private func registerSessionKeys() {
         sessionKeys.onAction = { [weak self] action in
             guard let self else { return }
             if let scrollCapture {
@@ -450,7 +468,7 @@ public final class OverlayWindowController {
             case .lastSelection: handleLastSelectionKey()
             }
         }
-        sessionKeys.start(keys: keys)
+        sessionKeys.start(keys: sessionKeyBindings)
     }
 
     private func preparePanels() {
@@ -542,8 +560,9 @@ public final class OverlayWindowController {
         refresh()
     }
 
-    private func pushUndoSnapshot() {
-        undoSnapshots.append(SelectionSnapshot(selection: selection, annotations: annotations))
+    private func pushUndoSnapshot(retainingAnnotations: Bool = false) {
+        undoSnapshots.append(SelectionSnapshot(selection: selection, annotations: annotations,
+                                               retainedAnnotationCount: retainingAnnotations ? annotations.count : 0))
         if undoSnapshots.count > Self.maxUndoSnapshots {
             undoSnapshots.removeFirst(undoSnapshots.count - Self.maxUndoSnapshots)
         }
@@ -573,16 +592,21 @@ public final class OverlayWindowController {
         refresh()
     }
 
-    func end(at point: CGPoint) {
-        pointerLocation = point
-        var clickStart: CGPoint?
-        if case .create(let start) = gesture { clickStart = start }
-        drag(to: point)
+    private func finishGesture() {
         if let pendingAnnotation, pendingAnnotation.rect.width >= 1, pendingAnnotation.rect.height >= 1 {
             annotations.append(pendingAnnotation)
         }
         pendingAnnotation = nil
         gesture = nil
+    }
+
+    func end(at point: CGPoint) {
+        guard gesture != nil else { return }
+        pointerLocation = point
+        var clickStart: CGPoint?
+        if case .create(let start) = gesture { clickStart = start }
+        drag(to: point)
+        finishGesture()
         // A press and release with no drag selects the whole window under it,
         // like the system's window capture. The selection then behaves exactly
         // like a dragged one: annotate, copy, OCR or scroll capture.
@@ -608,7 +632,7 @@ public final class OverlayWindowController {
 
     func undo() {
         scrollCaptureWarningPending = false
-        if !annotations.isEmpty {
+        if annotations.count > (undoSnapshots.last?.retainedAnnotationCount ?? 0) {
             annotations.removeLast()
         } else if let snapshot = undoSnapshots.popLast() {
             selection = snapshot.selection
@@ -618,16 +642,11 @@ public final class OverlayWindowController {
         refresh()
     }
 
-    /// Handles the configured "restore last selection" key.
-    ///
-    /// When the default bare `R` key is pressed while a selection is already
-    /// active, it keeps switching to the rectangle annotation tool so existing
-    /// annotation muscle memory is preserved; before a selection exists (or
-    /// whenever the user binds a different key), it restores the previous
-    /// capture's selection rectangle.
     @discardableResult
     func handleLastSelectionKey() -> Bool {
-        if !selection.isNull, lastSelectionKey == .lastSelectionDefault {
+        guard restoreKeyEnabled else { return false }
+        // Only an explicitly recorded bare R shares the rectangle tool.
+        if !selection.isNull, lastSelectionKey == .rectangleKey {
             tool = .rectangle
             refresh()
             return false
@@ -635,28 +654,20 @@ public final class OverlayWindowController {
         return restoreLastSelection()
     }
 
-    /// Restores the selection rectangle from the previous completed capture,
-    /// clamped to the current desktop bounds.
     @discardableResult
     func restoreLastSelection() -> Bool {
-        guard isPresented, !frames.isEmpty, gesture == nil, scrollCapture == nil,
-              !lastSelection.isNull else { return false }
-        let restored = lastSelection.intersection(desktop)
-        guard !restored.isNull, restored.width >= 1, restored.height >= 1 else {
-            Diagnostics.log("overlay: last selection outside current desktop")
-            return false
-        }
+        guard isPresented, scrollCapture == nil, let restored = restoredSelection else { return false }
+        // Finish an in-flight stroke before the snapshot. A subsequent drag or
+        // mouse-up must not move the restored frame or discard the redaction.
+        finishGesture()
         if !selection.isNull, selection != restored {
-            pushUndoSnapshot()
+            pushUndoSnapshot(retainingAnnotations: true)
         }
-        annotations.removeAll()
-        pendingAnnotation = nil
+        // Marks are in desktop coordinates. Only the crop changes.
         scrollCaptureWarningPending = false
         hoverWindow = .null
-        tool = .selection
         selection = restored
         refresh()
-        Diagnostics.log("overlay: restored last selection \(restored)")
         return true
     }
 
@@ -679,7 +690,7 @@ public final class OverlayWindowController {
             return false
         }
         scrollCaptureWarningPending = false
-        saveLastSelection(selection)
+        let scrollSelection = selection
         let session: ScrollCaptureController?
         if let starter = scrollSessionStarter {
             session = starter(selection, display.frame)
@@ -690,14 +701,14 @@ public final class OverlayWindowController {
             session.onFinish = { [weak self] image in
                 guard let self else { return }
                 scrollCapture = nil
+                saveLastSelection(scrollSelection, from: generation)
                 cancel()
                 onCapture?(image, false)
             }
             session.onSave = { [weak self] image in
                 guard let self else { return }
                 scrollCapture = nil
-                cancel()
-                self.deliverSavedImage(image)
+                deliverSavedImage(image, selection: scrollSelection)
             }
             session.onCancel = { [weak self] in
                 guard let self else { return }
@@ -705,6 +716,7 @@ public final class OverlayWindowController {
                 cancel()
             }
             scrollCapture = session
+            if !panels.isEmpty { registerSessionKeys() }
         }
         // The session grabs its own frames; the frozen full-display frames are
         // tens of megabytes per Retina screen and nothing reads them again.
@@ -714,7 +726,8 @@ public final class OverlayWindowController {
         }
         frames.removeAll()
         pointerLocation = nil
-        session?.start()
+        // Injected sessions are driven by tests without screen capture or UI.
+        if scrollSessionStarter == nil { session?.start() }
         return true
     }
 
@@ -726,7 +739,7 @@ public final class OverlayWindowController {
         scrollCaptureWarningPending = false
         do {
             let image = try AnnotationRenderer.render(frames: frames, selection: target, annotations: annotations)
-            saveLastSelection(target)
+            saveLastSelection(target, from: generation)
             cancel()
             onCapture?(image, textOnly)
         } catch {
@@ -739,23 +752,29 @@ public final class OverlayWindowController {
         scrollCaptureWarningPending = false
         do {
             let image = try AnnotationRenderer.render(frames: frames, selection: selection, annotations: annotations)
-            saveLastSelection(selection)
-            cancel()
-            deliverSavedImage(image)
+            deliverSavedImage(image, selection: selection)
         } catch {
             onError?(error)
         }
     }
 
-    private func deliverSavedImage(_ image: CGImage) {
-        if let onSave {
+    private func deliverSavedImage(_ image: CGImage, selection rect: CGRect) {
+        let session = generation
+        cancel()
+        let didSave: @MainActor () -> Void = { [weak self] in
+            self?.saveLastSelection(rect, from: session)
+        }
+        if let onSaveWithCompletion {
+            onSaveWithCompletion(image, didSave)
+        } else if let onSave {
             onSave(image)
         } else {
-            Self.presentDefaultSavePanel(for: image, onError: onError)
+            Self.presentDefaultSavePanel(for: image, onError: onError, didSave: didSave)
         }
     }
 
-    private static func presentDefaultSavePanel(for image: CGImage, onError: ((Error) -> Void)?) {
+    private static func presentDefaultSavePanel(for image: CGImage, onError: ((Error) -> Void)?,
+                                               didSave: @escaping @MainActor () -> Void) {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let panel = NSSavePanel()
@@ -772,6 +791,7 @@ public final class OverlayWindowController {
             }
             do {
                 try data.write(to: url, options: .atomic)
+                didSave()
             } catch {
                 onError?(error)
             }
