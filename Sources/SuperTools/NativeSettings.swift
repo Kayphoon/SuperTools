@@ -124,6 +124,7 @@ struct NativeSettings: Codable, Equatable {
     var clipboardImageLimit = ClipboardKindLimit()
     var imageKey: ActionKey = .imageDefault
     var textKey: ActionKey = .textDefault
+    var lastSelectionKey: ActionKey = .lastSelectionDefault
     /// Paste the selected history entry straight into the app the panel was opened
     /// from. Needs Accessibility; without the grant the entry is only copied.
     var pasteOnSelect = true
@@ -159,8 +160,28 @@ struct NativeSettings: Codable, Equatable {
         try historyShortcut.validate()
         try imageKey.validate()
         try textKey.validate()
+        try lastSelectionKey.validate()
         guard captureShortcut != historyShortcut else { throw NativeSettingsError.duplicateShortcuts }
-        guard imageKey != textKey else { throw NativeSettingsError.duplicateActionKeys }
+        guard !imageKey.conflicts(with: textKey), !lastSelectionKey.conflicts(with: imageKey),
+              !lastSelectionKey.conflicts(with: textKey) else {
+            throw NativeSettingsError.duplicateActionKeys
+        }
+        guard lastSelectionKey.canRestoreSelection(imageKey: imageKey, textKey: textKey) else {
+            throw NativeSettingsError.reservedCaptureKey
+        }
+    }
+
+    /// A legacy confirmation key may already use ⇧R. Three distinct, non-tool
+    /// shortcuts leave at least one choice free even with both keys customized.
+    fileprivate mutating func resetLastSelectionKey() {
+        let candidates: [ActionKey] = [
+            .lastSelectionDefault,
+            ActionKey(keyCode: 48, modifiers: 0),  // Tab
+            ActionKey(keyCode: 5, modifiers: 512)  // ⇧G
+        ]
+        lastSelectionKey = candidates.first {
+            $0.canRestoreSelection(imageKey: imageKey, textKey: textKey)
+        } ?? .lastSelectionDefault
     }
 
     // New fields must stay optional so a settings.json written by an older build
@@ -168,8 +189,8 @@ struct NativeSettings: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case captureShortcut, historyShortcut, imagePersistenceEnabled,
              clipboardLimitMode, clipboardStorageLimitMB, clipboardHistoryLimit,
-             imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates,
-             keystrokeStatsEnabled, hideProtectionOverride
+             imageKey, textKey, lastSelectionKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon,
+             autoCheckUpdates, autoDownloadUpdates, keystrokeStatsEnabled, hideProtectionOverride
         // Earlier builds used clipboardTextLimit and clipboardImageLimit for bare integers.
         case clipboardTextLimit = "clipboardTextRetention"
         case clipboardImageLimit = "clipboardImageRetention"
@@ -185,6 +206,7 @@ struct NativeSettings: Codable, Equatable {
          clipboardHistoryLimit: Int = ClipboardLimits.defaultLimit,
          imageKey: ActionKey = .imageDefault,
          textKey: ActionKey = .textDefault,
+         lastSelectionKey: ActionKey = .lastSelectionDefault,
          pasteOnSelect: Bool = true,
          keepMenusOpen: Bool = false,
          hideMenuBarIcon: Bool = false,
@@ -200,6 +222,7 @@ struct NativeSettings: Codable, Equatable {
         self.clipboardHistoryLimit = ClipboardLimits.clamped(clipboardHistoryLimit)
         self.imageKey = imageKey
         self.textKey = textKey
+        self.lastSelectionKey = lastSelectionKey
         self.pasteOnSelect = pasteOnSelect
         self.keepMenusOpen = keepMenusOpen
         self.hideMenuBarIcon = hideMenuBarIcon
@@ -233,8 +256,14 @@ struct NativeSettings: Codable, Equatable {
         // When only one key is given, the other must not default to the same key.
         let decodedImageKey = try container.decodeIfPresent(ActionKey.self, forKey: .imageKey)
         let decodedTextKey = try container.decodeIfPresent(ActionKey.self, forKey: .textKey)
+        let decodedLastSelectionKey = try container.decodeIfPresent(ActionKey.self, forKey: .lastSelectionKey)
         imageKey = decodedImageKey ?? (decodedTextKey == .imageDefault ? .textDefault : .imageDefault)
-        textKey = decodedTextKey ?? (decodedImageKey == .textDefault ? .imageDefault : .textDefault)
+        textKey = decodedTextKey ?? (decodedImageKey?.conflicts(with: .textDefault) == true ? .imageDefault : .textDefault)
+        if let decodedLastSelectionKey {
+            lastSelectionKey = decodedLastSelectionKey
+        } else {
+            resetLastSelectionKey()
+        }
         pasteOnSelect = try container.decodeIfPresent(Bool.self, forKey: .pasteOnSelect) ?? true
         keepMenusOpen = try container.decodeIfPresent(Bool.self, forKey: .keepMenusOpen) ?? false
         hideMenuBarIcon = try container.decodeIfPresent(Bool.self, forKey: .hideMenuBarIcon) ?? false
@@ -255,7 +284,8 @@ struct NativeSettings: Codable, Equatable {
 private struct StoredSettings: Codable {
     /// 1: Space copies the image and Return the text (was the reverse), and
     /// picking a history entry pastes it (was copy only).
-    static let currentDefaultsRevision = 1
+    /// 2: ⇧R restores the previous capture. Return and keypad Enter now share a binding.
+    static let currentDefaultsRevision = 2
 
     private enum CodingKeys: String, CodingKey { case defaultsRevision }
 
@@ -276,6 +306,24 @@ private struct StoredSettings: Codable {
                 settings.textKey = .textDefault
             }
             settings.pasteOnSelect = true
+        }
+        if revision < 2 {
+            // Older builds allowed distinct Return/Enter codes with identical modifiers.
+            // Keep the image binding unless Shift makes this a built-in text command.
+            // Plain Space is free in either case and cannot be a valid restore key.
+            if settings.imageKey != settings.textKey, settings.imageKey.conflicts(with: settings.textKey) {
+                if settings.imageKey.modifiers & 512 != 0 {
+                    settings.imageKey = .imageDefault
+                } else {
+                    settings.textKey = .imageDefault
+                }
+            }
+            // Early builds saved bare R by default and could fall back to P,
+            // now reserved for tools. Preserve any other usable customization.
+            if settings.lastSelectionKey == .rectangleKey ||
+                !settings.lastSelectionKey.canRestoreSelection(imageKey: settings.imageKey, textKey: settings.textKey) {
+                settings.resetLastSelectionKey()
+            }
         }
     }
 
@@ -315,8 +363,16 @@ struct SettingsStore {
     }
 
     func load() throws -> NativeSettings {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return NativeSettings() }
-        let data = try Data(contentsOf: fileURL)
+        try loadIfPresent() ?? NativeSettings()
+    }
+
+    func loadIfPresent() throws -> NativeSettings? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
         let settings = try JSONDecoder().decode(StoredSettings.self, from: data).settings
         try settings.validate()
         return settings
@@ -354,16 +410,17 @@ struct NativeResponse: Encodable {
 }
 
 enum NativeSettingsError: LocalizedError {
-    case reservedMenuShortcut
+    case reservedMenuShortcut, reservedCaptureKey
     case invalidRequest, invalidShortcut, duplicateShortcuts, duplicateActionKeys, lineTooLong, unavailable
 
     var errorDescription: String? {
         switch self {
         case .reservedMenuShortcut: return "⌘Q 和 ⌘, 已用于退出和偏好设置，请换一组快捷键。"
+        case .reservedCaptureKey: return "该按键已用于截图操作，请避开保存、取字、撤销和工具键。"
         case .invalidRequest: return "设置请求无效。请使用正整数作为请求编号，并指定受支持的操作。"
         case .invalidShortcut: return "请使用 0 到 127 范围内的键码，并至少按住 ⌘、⌥ 或 ⌃ 中的一个键（F1–F20 功能键可单独使用）。仅支持 ⌘、⇧、⌥ 和 ⌃ 修饰键。"
         case .duplicateShortcuts: return "截图和剪贴板历史不能使用同一组快捷键。"
-        case .duplicateActionKeys: return "「复制图片」和「识别文字」不能是同一个键。"
+        case .duplicateActionKeys: return "「复制图片」、「识别文字」和「上次截图位置」不能是同一个键。"
         case .lineTooLong: return "设置请求超过单行 8192 字节的上限。"
         case .unavailable: return "剪贴板历史暂不可用。"
         }

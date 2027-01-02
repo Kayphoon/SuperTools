@@ -35,6 +35,31 @@ public enum ResizeHandle: CaseIterable {
 }
 
 public enum SelectionGeometry {
+    /// A single rectangle can span adjacent displays, but must not bridge a
+    /// gap. For disjoint or L-shaped coverage keep the largest visible piece.
+    static func restored(_ saved: CGRect, on screens: [CGRect]) -> CGRect? {
+        guard !saved.isNull else { return nil }
+        let pieces = screens.map { saved.intersection($0) }
+            .filter { !$0.isNull && $0.width >= 1 && $0.height >= 1 }
+        guard let largest = pieces.max(by: { $0.width * $0.height < $1.width * $1.height }) else {
+            return nil
+        }
+        let bounds = pieces.reduce(CGRect.null) { $0.union($1) }
+        // Check each vertical strip between display edges for uninterrupted
+        // coverage. This also handles overlapping or mirrored displays.
+        let edges = Set(pieces.flatMap { [$0.minX, $0.maxX] }).sorted()
+        for (left, right) in zip(edges, edges.dropFirst()) {
+            var top = bounds.minY
+            for piece in pieces.sorted(by: { $0.minY < $1.minY })
+                where piece.minX <= left && piece.maxX >= right {
+                if piece.minY > top { return largest }
+                top = max(top, piece.maxY)
+            }
+            if top < bounds.maxY { return largest }
+        }
+        return bounds
+    }
+
     public static func rectangle(from start: CGPoint, to end: CGPoint, within bounds: CGRect) -> CGRect {
         CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
                width: abs(start.x - end.x), height: abs(start.y - end.y)).intersection(bounds)

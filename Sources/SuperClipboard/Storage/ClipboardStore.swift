@@ -131,7 +131,8 @@ public final class ClipboardStore {
                 historyLimit: Int = ClipboardLimits.defaultLimit,
                 storageLimitMB: Int = ClipboardLimits.defaultStorageLimitMB,
                 textLimit: ClipboardKindLimit = .init(),
-                imageLimit: ClipboardKindLimit = .init()) throws {
+                imageLimit: ClipboardKindLimit = .init(),
+                restoreHistory: Bool = true) throws {
         self.textLimit = textLimit
         self.imageLimit = imageLimit
         self.limitMode = limitMode
@@ -139,7 +140,8 @@ public final class ClipboardStore {
         self.storageLimitMB = ClipboardLimits.clampedStorageMB(storageLimitMB)
         cache = ImageDiskCache(directory: directory)
         indexURL = directory.appendingPathComponent("history.json")
-        guard FileManager.default.fileExists(atPath: indexURL.path) else { return }
+        // A disabled cache must not be opened and reconciled just to turn it off.
+        guard restoreHistory, FileManager.default.fileExists(atPath: indexURL.path) else { return }
         let size = try indexURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size <= Self.maxIndexFileBytes else { throw ClipboardError.invalidCache }
         let saved = try JSONDecoder().decode([SavedEntry].self, from: Data(contentsOf: indexURL))

@@ -57,6 +57,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         case history
         case imageKey
         case textKey
+        case lastSelectionKey
     }
 
     // MARK: - Kami palette
@@ -458,10 +459,12 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private let historyValueLabel = NSTextField(labelWithString: "")
     private let imageKeyValueLabel = NSTextField(labelWithString: "")
     private let textKeyValueLabel = NSTextField(labelWithString: "")
+    private let lastSelectionKeyValueLabel = NSTextField(labelWithString: "")
     private let recordCaptureButton = NSButton(title: "录制", target: nil, action: nil)
     private let recordHistoryButton = NSButton(title: "录制", target: nil, action: nil)
     private let recordImageKeyButton = NSButton(title: "录制", target: nil, action: nil)
     private let recordTextKeyButton = NSButton(title: "录制", target: nil, action: nil)
+    private let recordLastSelectionKeyButton = NSButton(title: "录制", target: nil, action: nil)
     private let menuBarSwitch = NSSwitch()
     private let pasteSwitch = NSSwitch()
     private let screenRecordingStatus = NSTextField(labelWithString: "")
@@ -936,6 +939,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
                    button: recordHistoryButton, action: #selector(recordHistoryShortcut))
         ])
         let actions = card(rows: [
+            keyRow(label: "截图时 · 上次位置", footnote: "默认 ⇧R 上次位置，截图时可反复恢复。若改为 R，仅在无选区时恢复，有选区时画矩形。",
+                   value: lastSelectionKeyValueLabel, button: recordLastSelectionKeyButton, action: #selector(recordLastSelectionKey)),
             keyRow(label: "截图后 · 复制图片", footnote: "默认空格，双击选区效果相同；在剪贴板历史里按它选用原内容。",
                    value: imageKeyValueLabel, button: recordImageKeyButton, action: #selector(recordImageKey)),
             keyRow(label: "截图后 · 识别文字", footnote: "默认 ↵，⇧↵ / ⌘C 同样可用；在剪贴板历史里按它（或 ⇧↵）只取文字。",
@@ -1309,14 +1314,17 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         historyValueLabel.stringValue = settings.historyShortcut.displayString
         imageKeyValueLabel.stringValue = settings.imageKey.displayString
         textKeyValueLabel.stringValue = settings.textKey.displayString
+        lastSelectionKeyValueLabel.stringValue = settings.lastSelectionKey.displayString
         recordCaptureButton.title = recordingTarget == .capture ? "按下…" : "录制"
         recordHistoryButton.title = recordingTarget == .history ? "按下…" : "录制"
         recordImageKeyButton.title = recordingTarget == .imageKey ? "按下…" : "录制"
         recordTextKeyButton.title = recordingTarget == .textKey ? "按下…" : "录制"
+        recordLastSelectionKeyButton.title = recordingTarget == .lastSelectionKey ? "按下…" : "录制"
         styleRecordButton(recordCaptureButton, active: recordingTarget == .capture)
         styleRecordButton(recordHistoryButton, active: recordingTarget == .history)
         styleRecordButton(recordImageKeyButton, active: recordingTarget == .imageKey)
         styleRecordButton(recordTextKeyButton, active: recordingTarget == .textKey)
+        styleRecordButton(recordLastSelectionKeyButton, active: recordingTarget == .lastSelectionKey)
         // The switch reads as the positive form: on = icon shown.
         menuBarSwitch.state = settings.hideMenuBarIcon ? .off : .on
         pasteSwitch.state = settings.pasteOnSelect ? .on : .off
@@ -1919,6 +1927,10 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         recordingTarget == .textKey ? cancelRecording() : startRecording(.textKey)
     }
 
+    @objc private func recordLastSelectionKey() {
+        recordingTarget == .lastSelectionKey ? cancelRecording() : startRecording(.lastSelectionKey)
+    }
+
     @objc private func restoreDefaults() {
         stopRecording()
         var updated = settings
@@ -1926,6 +1938,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         updated.historyShortcut = .history
         updated.imageKey = .imageDefault
         updated.textKey = .textDefault
+        updated.lastSelectionKey = .lastSelectionDefault
         applyUpdatedSettings(updated, message: "已恢复默认按键")
     }
 
@@ -1962,6 +1975,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             statusLabel.stringValue = "请按下包含 Command / Option / Control 的组合键，或 F1–F20 功能键（Esc 取消）"
         case .imageKey, .textKey:
             statusLabel.stringValue = "请按下截图后要用的确认键，可用回车、空格等普通键（Esc 取消）"
+        case .lastSelectionKey:
+            statusLabel.stringValue = "请按下截图时恢复上次位置要用的按键，可用普通键或组合键（Esc 取消）"
         }
         window?.makeFirstResponder(nil)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -1983,15 +1998,22 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
                         try shortcut.validate()
                         if activeTarget == .capture { updated.captureShortcut = shortcut }
                         else { updated.historyShortcut = shortcut }
-                    case .imageKey, .textKey:
+                    case .imageKey, .textKey, .lastSelectionKey:
                         let key = ActionKey(keyCode: Int(event.keyCode),
                                             modifierFlags: event.modifierFlags)
                         try key.validate()
-                        if activeTarget == .imageKey { updated.imageKey = key }
-                        else { updated.textKey = key }
+                        switch activeTarget {
+                        case .imageKey: updated.imageKey = key
+                        case .textKey: updated.textKey = key
+                        case .lastSelectionKey: updated.lastSelectionKey = key
+                        case .capture, .history: break
+                        }
                     }
                     self.stopRecording()
-                    self.applyUpdatedSettings(updated, message: "按键已更新")
+                    let sharedRectangleKey = activeTarget == .lastSelectionKey && updated.lastSelectionKey == .rectangleKey
+                    self.applyUpdatedSettings(updated, message: sharedRectangleKey
+                        ? "已设为 R，未框选时恢复上次位置，已有选区时切换为矩形标注。"
+                        : "按键已更新")
                 } catch {
                     self.statusLabel.textColor = .systemRed
                     self.statusLabel.stringValue = error.localizedDescription

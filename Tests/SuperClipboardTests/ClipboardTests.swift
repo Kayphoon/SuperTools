@@ -745,6 +745,148 @@ struct ClipboardTests {
         #expect(recorded.textKey == commandT)
     }
 
+    @Test @MainActor func testLegacyEnterPairPreservesHistoryAndDispatchesDistinctActions() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        let store = SettingsStore(directory: directory)
+        let history = try ClipboardStore(directory: directory.appendingPathComponent("clipboard"))
+        try history.setImagePersistenceEnabled(true)
+        let id = try #require(try history.recordImage(image()))
+        let json = """
+        {"defaultsRevision":1,"imagePersistenceEnabled":true,"pasteOnSelect":false,
+         "clipboardTextRetention":{"isEnabled":true,"count":500},
+         "clipboardImageRetention":{"isEnabled":true,"count":80},
+         "captureShortcut":{"keyCode":20,"modifiers":768},
+         "imageKey":{"keyCode":76,"modifiers":0},"textKey":{"keyCode":36,"modifiers":0}}
+        """
+        try Data(json.utf8).write(to: store.fileURL)
+        let (settings, restored) = try CaptureAppDelegate.loadClipboard(settingsStore: store, cacheRoot: directory)
+        try settings.validate()
+        #expect(settings.imagePersistenceEnabled)
+        #expect(restored.imagePersistenceEnabled)
+        #expect(restored.entries.first?.id == id)
+        #expect(settings.clipboardTextLimit == .init(isEnabled: true, count: 500))
+        #expect(settings.clipboardImageLimit == .init(isEnabled: true, count: 80))
+        #expect(!settings.pasteOnSelect)
+        #expect(settings.captureShortcut == NativeShortcut(keyCode: 20, modifiers: 768))
+        #expect(settings.imageKey == ActionKey(keyCode: 76, modifiers: 0))
+        #expect(settings.textKey == ActionKey(keyCode: 49, modifiers: 0))
+        #expect(settings.lastSelectionKey == .lastSelectionDefault)
+        try store.save(settings)
+        #expect(try store.load() == settings)
+
+        let suite = "com.supertools.tests.enter.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = OverlayWindowController(prepareUI: false, defaults: defaults)
+        controller.imageKey = settings.imageKey
+        controller.textKey = settings.textKey
+        controller.lastSelectionKey = settings.lastSelectionKey
+        let rect = CGRect(x: 0, y: 0, width: 128, height: 128)
+        let frame = DisplayFrame(frame: rect, image: try image(width: 128, height: 128))
+        let canvas = CanvasView(frame: rect)
+        canvas.coordinator = controller
+        for (code, characters, textOnly) in [(76, "\u{3}", false), (36, "\r", false), (49, " ", true)] {
+            controller.seedForTesting(frames: [frame], selection: rect)
+            let bindings = controller.sessionKeyBindings.filter { $0.keyCode == code && $0.modifiers == 0 }
+            let expected: SessionHotKeys.Action = textOnly ? .confirmText : .confirmImage
+            #expect(bindings.map(\.action) == [expected])
+            var captures: [Bool] = []
+            controller.onCapture = { _, text in captures.append(text) }
+            canvas.keyDown(with: typedKey(UInt16(code), characters))
+            #expect(captures == [textOnly])
+        }
+    }
+
+    @Test func testEnterMigrationHonoursModifiersAndRestoreKey() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = SettingsStore(directory: directory)
+        func load(_ imageMods: Int, _ textMods: Int, restore: ActionKey) throws -> NativeSettings {
+            let json = """
+            {"defaultsRevision":1,"imageKey":{"keyCode":36,"modifiers":\(imageMods)},
+             "textKey":{"keyCode":76,"modifiers":\(textMods)},
+             "lastSelectionKey":{"keyCode":\(restore.keyCode),"modifiers":\(restore.modifiers)}}
+            """
+            try Data(json.utf8).write(to: store.fileURL)
+            return try store.load()
+        }
+        let tab = ActionKey(keyCode: 48, modifiers: 0)
+        let shifted = try load(512, 512, restore: tab)
+        #expect(shifted.imageKey == .imageDefault)
+        #expect(shifted.textKey == ActionKey(keyCode: 76, modifiers: 512))
+        #expect(shifted.lastSelectionKey == tab)
+
+        let optionEnter = ActionKey(keyCode: 76, modifiers: 2048)
+        let conflict = try load(2048, 2048, restore: optionEnter)
+        #expect(conflict.imageKey == ActionKey(keyCode: 36, modifiers: 2048))
+        #expect(conflict.textKey == .imageDefault)
+        #expect(conflict.lastSelectionKey == .lastSelectionDefault)
+
+        let distinct = try load(0, 2048, restore: tab)
+        #expect(distinct.imageKey == .textDefault)
+        #expect(distinct.textKey == optionEnter)
+        #expect(distinct.lastSelectionKey == tab)
+    }
+
+    @Test @MainActor func testInvalidSettingsLeaveClipboardAndOriginalSettingsUntouched() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        let store = SettingsStore(directory: directory)
+        let cache = directory.appendingPathComponent("clipboard")
+        let history = try ClipboardStore(directory: cache)
+        try history.setImagePersistenceEnabled(true)
+        try history.recordImage(image())
+        let original = try #require(history.entries.first?.imageURL)
+        let png = try Data(contentsOf: original)
+        let index = cache.appendingPathComponent("history.json")
+        let savedIndex = try Data(contentsOf: index)
+        // Even opening the index would remove an unindexed original during reconciliation.
+        let pending = cache.appendingPathComponent(String(repeating: "a", count: 64) + ".png")
+        try png.write(to: pending)
+        for json in [
+            "{",
+            #"{"imagePersistenceEnabled":"invalid"}"#,
+            #"{"defaultsRevision":1,"imageKey":{"keyCode":36,"modifiers":0},"textKey":{"keyCode":36,"modifiers":0}}"#,
+            #"{"defaultsRevision":2,"imageKey":{"keyCode":76,"modifiers":0},"textKey":{"keyCode":36,"modifiers":0}}"#
+        ] {
+            let data = Data(json.utf8)
+            try data.write(to: store.fileURL)
+            #expect(throws: (any Error).self) {
+                try CaptureAppDelegate.loadClipboard(settingsStore: store, cacheRoot: directory)
+            }
+            #expect(try Data(contentsOf: store.fileURL) == data)
+            #expect(try Data(contentsOf: index) == savedIndex)
+            #expect(try Data(contentsOf: original) == png)
+            #expect(try Data(contentsOf: pending) == png)
+        }
+    }
+
+    @Test @MainActor func testDisabledCacheSkipsRestoreAndMissingSettingsInheritHistory() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        let store = SettingsStore(directory: directory)
+        let cache = directory.appendingPathComponent("clipboard")
+        let history = try ClipboardStore(directory: cache)
+        try history.setImagePersistenceEnabled(true)
+        try history.recordImage(image())
+        let original = try #require(history.entries.first?.imageURL)
+        try Data("{}".utf8).write(to: store.fileURL)
+        let disabled = try CaptureAppDelegate.loadClipboard(settingsStore: store, cacheRoot: directory)
+        #expect(!disabled.store.imagePersistenceEnabled)
+        #expect(disabled.store.entries.isEmpty)
+        disabled.store.recordText("memory only")
+        #expect(FileManager.default.fileExists(atPath: original.path))
+
+        try FileManager.default.removeItem(at: store.fileURL)
+        let inherited = try CaptureAppDelegate.loadClipboard(settingsStore: store, cacheRoot: directory)
+        #expect(inherited.settings.imagePersistenceEnabled)
+        #expect(inherited.store.entries.first?.imageURL == original)
+        try inherited.store.setImagePersistenceEnabled(false)
+        #expect(!FileManager.default.fileExists(atPath: cache.path))
+    }
+
     @Test func testSettingsWithOnlyOneActionKeyStayValid() throws {
         for json in [#"{"imageKey":{"keyCode":36,"modifiers":0}}"#, #"{"textKey":{"keyCode":49,"modifiers":0}}"#] {
             let decoded = try JSONDecoder().decode(NativeSettings.self, from: Data(json.utf8))
@@ -924,6 +1066,86 @@ struct ClipboardTests {
         var settings = NativeSettings()
         settings.textKey = settings.imageKey
         #expect(throws: (any Error).self) { try settings.validate() }
+
+        var dupWithImage = NativeSettings()
+        dupWithImage.lastSelectionKey = dupWithImage.imageKey
+        #expect(throws: (any Error).self) { try dupWithImage.validate() }
+
+        var dupWithText = NativeSettings()
+        dupWithText.lastSelectionKey = dupWithText.textKey
+        #expect(throws: (any Error).self) { try dupWithText.validate() }
+    }
+
+    @Test func testLastSelectionKeyDefaultsToShiftRAndAvoidsLegacyConflicts() throws {
+        let defaults = NativeSettings()
+        #expect(defaults.lastSelectionKey == ActionKey(keyCode: 15, modifiers: 512))
+        try defaults.validate()
+
+        // Existing confirm keys win, even when they occupy both the new
+        // default and the first fallback. The old P fallback is a tool key.
+        let legacy = #"{"imageKey":{"keyCode":15,"modifiers":512},"textKey":{"keyCode":48,"modifiers":0}}"#
+        let decoded = try JSONDecoder().decode(NativeSettings.self, from: Data(legacy.utf8))
+        try decoded.validate()
+        #expect(decoded.imageKey == .lastSelectionDefault)
+        #expect(decoded.textKey == ActionKey(keyCode: 48, modifiers: 0))
+        #expect(decoded.lastSelectionKey == ActionKey(keyCode: 5, modifiers: 512))
+    }
+
+    @Test func testLastSelectionKeyMigratesOnceAndPreservesCustomizations() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let store = SettingsStore(directory: directory)
+
+        func loadRevisionOne(_ keyCode: Int) throws -> NativeSettings {
+            let old = """
+            {"defaultsRevision":1,"lastSelectionKey":{"keyCode":\(keyCode),"modifiers":0},
+             "imageKey":{"keyCode":36,"modifiers":0},"textKey":{"keyCode":49,"modifiers":0},"pasteOnSelect":false}
+            """
+            try Data(old.utf8).write(to: store.fileURL)
+            return try store.load()
+        }
+
+        var migrated = try loadRevisionOne(15)
+        #expect(migrated.lastSelectionKey == .lastSelectionDefault)
+        #expect(migrated.imageKey == .textDefault)
+        #expect(migrated.textKey == .imageDefault)
+        #expect(!migrated.pasteOnSelect)
+        #expect(try loadRevisionOne(35).lastSelectionKey == .lastSelectionDefault) // P
+        #expect(try loadRevisionOne(48).lastSelectionKey == ActionKey(keyCode: 48, modifiers: 0))
+
+        // Explicitly recording bare R after the migration is supported.
+        migrated.lastSelectionKey = .rectangleKey
+        try store.save(migrated)
+        #expect(try store.load() == migrated)
+        try store.save(store.load())
+        #expect(try store.load() == migrated)
+    }
+
+    @Test func testLastSelectionKeyRejectsCaptureCommandsAndToolKeys() throws {
+        let reserved: [ActionKey] = [
+            ActionKey(keyCode: 1, modifiers: 256),  // ⌘S
+            ActionKey(keyCode: 8, modifiers: 256),  // ⌘C
+            ActionKey(keyCode: 6, modifiers: 256),  // ⌘Z
+            ActionKey(keyCode: 36, modifiers: 512), // ⇧↵
+            ActionKey(keyCode: 76, modifiers: 512), // ⇧ keypad Enter
+            ActionKey(keyCode: 76, modifiers: 0),
+            .imageDefault, .textDefault
+        ]
+        for key in reserved {
+            let settings = NativeSettings(lastSelectionKey: key)
+            #expect(throws: NativeSettingsError.self) { try settings.validate() }
+        }
+        for code in [46, 37, 9, 35, 17] { // M, L, V, P, T
+            for modifiers in [0, 512] {
+                let settings = NativeSettings(lastSelectionKey: ActionKey(keyCode: code, modifiers: modifiers))
+                #expect(throws: NativeSettingsError.self) { try settings.validate() }
+            }
+        }
+        let custom = NativeSettings(imageKey: ActionKey(keyCode: 76, modifiers: 2048),
+                                    lastSelectionKey: ActionKey(keyCode: 36, modifiers: 2048))
+        #expect(throws: NativeSettingsError.self) { try custom.validate() }
+        try NativeSettings(lastSelectionKey: .rectangleKey).validate()
     }
 
     @Test func testHideMenuBarIconDefaultsOffAndPersists() throws {
@@ -949,6 +1171,7 @@ struct ClipboardTests {
         #expect(decoded.imagePersistenceEnabled)
         #expect(decoded.imageKey == .imageDefault)
         #expect(decoded.textKey == .textDefault)
+        #expect(decoded.lastSelectionKey == .lastSelectionDefault)
     }
 
     @Test func testVersionCompareOrdersDottedVersionsNumerically() {

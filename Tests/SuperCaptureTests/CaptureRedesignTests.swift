@@ -253,6 +253,79 @@ struct CaptureRedesignTests {
         #expect(startedCount == 1)
     }
 
+    @Test func testScrollSelectionChangesOnlyAfterSuccessfulFinishOrSave() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let display = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let frame = DisplayFrame(frame: display, image: try makeTestImage())
+        let previous = CGRect(x: 5, y: 10, width: 90, height: 80)
+        let region = CGRect(x: 40, y: 30, width: 120, height: 150)
+        let controller = OverlayWindowController(prepareUI: false, defaults: defaults)
+        controller.seedForTesting(frames: [frame], selection: previous)
+        controller.confirm(textOnly: false)
+
+        @MainActor func startScroll(_ rect: CGRect) throws -> ScrollCaptureController {
+            let session = ScrollCaptureController(selection: rect, displayFrame: display)
+            controller.scrollSessionStarter = { _, _ in session }
+            controller.seedForTesting(frames: [frame], selection: rect)
+            try #require(controller.beginScrollCapture())
+            return session
+        }
+
+        let cancelled = try startScroll(region)
+        #expect(!controller.sessionKeyBindings.contains { $0.action == .lastSelection })
+        #expect(controller.lastSelection == previous)
+        cancelled.apply(ScrollCaptureController.stitch(cancelled.state, frame: frame.image))
+        cancelled.cancel()
+        #expect(OverlayWindowController.storedLastSelection(defaults: defaults) == previous)
+
+        let failed = try startScroll(region)
+        for _ in 0..<ScrollCaptureController.failurePauseThreshold { failed.recordCaptureFailure() }
+        #expect(failed.closed)
+        #expect(!controller.isCaptureActive)
+        #expect(controller.lastSelection == previous)
+        #expect(OverlayWindowController.storedLastSelection(defaults: defaults) == previous)
+
+        let completed = try startScroll(region)
+        completed.apply(ScrollCaptureController.stitch(completed.state, frame: frame.image))
+        completed.finish()
+        #expect(controller.lastSelection == region)
+        #expect(OverlayWindowController.storedLastSelection(defaults: defaults) == region)
+
+        var didSave: (@MainActor () -> Void)?
+        controller.onSaveWithCompletion = { _, completion in didSave = completion }
+        let saving = try startScroll(previous)
+        saving.apply(ScrollCaptureController.stitch(saving.state, frame: frame.image))
+        saving.save()
+        // Cancelling the panel or failing to write never invokes the success callback.
+        #expect(!controller.isCaptureActive)
+        #expect(controller.lastSelection == region)
+        #expect(OverlayWindowController.storedLastSelection(defaults: defaults) == region)
+        let completeWrite = try #require(didSave)
+        completeWrite()
+        #expect(controller.lastSelection == previous)
+        #expect(OverlayWindowController.storedLastSelection(defaults: defaults) == previous)
+    }
+
+    @Test func testDelayedSaveCannotOverwriteNewerConfirmedSelection() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let frame = DisplayFrame(frame: CGRect(x: 0, y: 0, width: 200, height: 200), image: try makeTestImage())
+        let controller = OverlayWindowController(prepareUI: false, defaults: defaults)
+        var didSave: (@MainActor () -> Void)?
+        controller.onSaveWithCompletion = { _, completion in didSave = completion }
+        controller.seedForTesting(frames: [frame], selection: frame.frame)
+        controller.save()
+        #expect(controller.lastSelection.isNull)
+        let completeWrite = try #require(didSave)
+        let newer = CGRect(x: 10, y: 20, width: 80, height: 90)
+        controller.seedForTesting(frames: [frame], selection: newer)
+        controller.confirm(textOnly: false)
+        completeWrite()
+        #expect(controller.lastSelection == newer)
+        #expect(OverlayWindowController.storedLastSelection(defaults: defaults) == newer)
+    }
+
     // MARK: - P0: Save callback & 4-color palette boundaries
 
     @Test func testSaveCallbackDeliversRenderedImageWithoutFiringOnCapture() throws {
@@ -685,5 +758,230 @@ struct CaptureRedesignTests {
         controller.cancel()
         #expect(!controller.showsSelectionLoupe)
         #expect(controller.pointerLocation == nil)
+    }
+
+    // MARK: - Last capture selection shortcut & persistence
+
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suite = "com.supertools.tests.lastSelection.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return (defaults, suite)
+    }
+
+    @Test func testLastSelectionPersistsAcrossLaunchesAndRestoresWithinDesktop() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let display = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let frame = DisplayFrame(frame: display, image: try makeTestImage(width: 2000, height: 1600))
+
+        // First capture confirms a selection and persists it.
+        let first = OverlayWindowController(prepareUI: false, defaults: defaults)
+        let capturedRect = CGRect(x: 120, y: 140, width: 320, height: 220)
+        var capturedCount = 0
+        first.onCapture = { _, _ in capturedCount += 1 }
+        first.seedForTesting(frames: [frame], selection: capturedRect)
+        first.confirm(textOnly: false)
+        #expect(capturedCount == 1)
+        #expect(first.lastSelection == capturedRect)
+
+        // Cancelling a subsequent capture must not erase the persisted rect.
+        first.seedForTesting(frames: [frame], selection: CGRect(x: 10, y: 10, width: 50, height: 50))
+        first.cancel()
+        #expect(first.lastSelection == capturedRect)
+
+        // A fresh controller (simulating app relaunch) loads and restores the saved rect.
+        let relaunched = OverlayWindowController(prepareUI: false, defaults: defaults)
+        relaunched.seedForTesting(frames: [frame])
+        #expect(relaunched.hasLastSelection)
+        #expect(relaunched.preSelectionHintText.contains("⇧R 上次位置"))
+        #expect(relaunched.handleLastSelectionKey())
+        #expect(relaunched.selection == capturedRect)
+        #expect(relaunched.tool == .selection)
+
+        // When the desktop shrinks, restoring clamps to the visible desktop intersection.
+        let smallerDisplay = CGRect(x: 0, y: 0, width: 300, height: 250)
+        let smallerFrame = DisplayFrame(frame: smallerDisplay, image: try makeTestImage(width: 600, height: 500))
+        let clampedController = OverlayWindowController(prepareUI: false, defaults: defaults)
+        clampedController.seedForTesting(frames: [smallerFrame])
+        #expect(clampedController.restoreLastSelection())
+        #expect(clampedController.selection == CGRect(x: 120, y: 140, width: 180, height: 110))
+
+        // When the saved rect is completely off the current desktop (e.g. disconnected display), ignore safely.
+        let detachedDisplay = CGRect(x: 2000, y: 0, width: 1000, height: 800)
+        let detachedFrame = DisplayFrame(frame: detachedDisplay, image: try makeTestImage(width: 2000, height: 1600))
+        let detachedController = OverlayWindowController(prepareUI: false, defaults: defaults)
+        detachedController.seedForTesting(frames: [detachedFrame])
+        #expect(!detachedController.hasLastSelection)
+        #expect(!detachedController.restoreLastSelection())
+        #expect(detachedController.selection.isNull)
+    }
+
+    private func press(_ code: UInt16, _ characters: String, _ flags: NSEvent.ModifierFlags = [],
+                       on canvas: CanvasView) throws {
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: 0, windowNumber: 0, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+        canvas.keyDown(with: event)
+    }
+
+    @Test func testShiftRRestoresRepeatedlyAndTakesPrecedenceOverFullScreenHover() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let display = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let frame = DisplayFrame(frame: display, image: try makeTestImage())
+        let previous = CGRect(x: 25, y: 30, width: 120, height: 80)
+        let controller = OverlayWindowController(prepareUI: false, defaults: defaults)
+        controller.seedForTesting(frames: [frame], selection: previous)
+        controller.confirm(textOnly: false)
+        #expect(controller.sessionKeyBindings.isEmpty)
+        controller.seedForTesting(frames: [frame], windowTargets: [display])
+        let canvas = CanvasView(frame: display)
+        canvas.coordinator = controller
+        controller.hover(at: CGPoint(x: 50, y: 50))
+        #expect(controller.hoverWindow == display)
+        let bindings = controller.sessionKeyBindings.filter { $0.action == .lastSelection }
+        #expect(bindings.count == 1)
+        #expect(bindings.first?.keyCode == 15)
+        #expect(bindings.first?.modifiers == 512)
+        try press(15, "r", on: canvas)
+        #expect(controller.selection.isNull)
+        #expect(controller.tool == .rectangle)
+        try press(15, "R", .shift, on: canvas)
+        #expect(controller.selection == previous)
+        #expect(controller.hoverWindow.isNull)
+        controller.tool = .selection
+        controller.begin(at: CGPoint(x: 75, y: 60))
+        controller.end(at: CGPoint(x: 85, y: 70))
+        let moved = previous.offsetBy(dx: 10, dy: 10)
+        #expect(controller.selection == moved)
+        try press(15, "r", on: canvas)
+        #expect(controller.selection == moved)
+        #expect(controller.tool == .rectangle)
+        try press(15, "R", .shift, on: canvas)
+        #expect(controller.selection == previous)
+        try press(6, "z", .command, on: canvas)
+        #expect(controller.selection == moved)
+        try press(15, "R", .shift, on: canvas)
+        var result: CGImage?
+        controller.onCapture = { image, _ in result = image }
+        try press(49, " ", on: canvas)
+        #expect(result?.width == 120)
+        #expect(result?.height == 80)
+        #expect(!controller.isPresented)
+        #expect(controller.sessionKeyBindings.isEmpty)
+    }
+
+    @Test func testRestoreKeepsMarksAndUndoOrderAndCopiesRedactedPixels() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let display = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let frame = DisplayFrame(frame: display, image: try makeTestImage())
+        let controller = OverlayWindowController(prepareUI: false, defaults: defaults)
+        let previous = CGRect(x: 10, y: 10, width: 160, height: 160)
+        controller.seedForTesting(frames: [frame], selection: previous)
+        controller.confirm(textOnly: false)
+        controller.seedForTesting(frames: [frame], selection: display)
+        controller.tool = .rectangle
+        controller.begin(at: CGPoint(x: 100, y: 80))
+        controller.end(at: CGPoint(x: 150, y: 140))
+        controller.tool = .mosaic
+        controller.begin(at: CGPoint(x: 30, y: 30))
+        controller.drag(to: CGPoint(x: 94, y: 94))
+        // Restore during the stroke, then release the mouse and repeat.
+        #expect(controller.handleLastSelectionKey())
+        controller.end(at: CGPoint(x: 180, y: 180))
+        let marks = controller.annotations
+        #expect(marks.map(\.kind) == [.rectangle, .mosaic])
+        #expect(marks.last?.rect == CGRect(x: 30, y: 30, width: 64, height: 64))
+        #expect(controller.handleLastSelectionKey())
+        #expect(controller.selection == previous)
+        #expect(controller.annotations.map(\.rect) == marks.map(\.rect))
+        #expect(controller.tool == .mosaic)
+        controller.begin(at: CGPoint(x: 120, y: 120))
+        controller.end(at: CGPoint(x: 140, y: 140))
+        controller.undo()
+        #expect(controller.selection == previous)
+        #expect(controller.annotations.count == 2)
+        controller.undo()
+        #expect(controller.selection == display)
+        #expect(controller.annotations.map(\.rect) == marks.map(\.rect))
+        #expect(controller.handleLastSelectionKey())
+        #expect(controller.handleLastSelectionKey())
+        var result: CGImage?
+        controller.onCapture = { image, _ in result = image }
+        controller.confirm(textOnly: false)
+        let image = try #require(result)
+        let data = try #require(image.dataProvider?.data)
+        let pixels = try #require(CFDataGetBytePtr(data))
+        // The unredacted test pattern changes every row. Sample two rows in
+        // the same 16-pixel cell, inside the restored crop's mosaic.
+        let offset = 80 * image.bytesPerRow + 25 * 4
+        #expect(pixels[offset] == pixels[offset + image.bytesPerRow])
+    }
+
+    @Test func testRestoreBindingsRespectReservedActionsAndCustomBareR() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let display = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let frame = DisplayFrame(frame: display, image: try makeTestImage())
+        let controller = OverlayWindowController(prepareUI: false, defaults: defaults)
+        controller.seedForTesting(frames: [frame], selection: display)
+        controller.confirm(textOnly: false)
+        controller.seedForTesting(frames: [frame])
+        let canvas = CanvasView(frame: display)
+        canvas.coordinator = controller
+        for (code, modifiers) in [(1, 256), (6, 256), (8, 256), (36, 512), (76, 512),
+                                  (49, 0), (36, 0), (76, 0), (46, 0), (37, 0), (9, 0),
+                                  (35, 0), (17, 0), (46, 512), (18, 0), (33, 0), (123, 0)] {
+            controller.lastSelectionKey = ActionKey(keyCode: code, modifiers: modifiers)
+            #expect(!controller.sessionKeyBindings.contains { $0.action == .lastSelection })
+            #expect(!controller.handleLastSelectionKey())
+        }
+        controller.lastSelectionKey = ActionKey(keyCode: 46, modifiers: 512)
+        try press(46, "M", .shift, on: canvas)
+        #expect(controller.tool == .mosaic)
+        #expect(controller.selection.isNull)
+        controller.lastSelectionKey = .rectangleKey
+        try press(15, "r", on: canvas)
+        #expect(controller.selection == display)
+        let current = CGRect(x: 20, y: 20, width: 120, height: 120)
+        controller.selection = current
+        try press(15, "r", on: canvas)
+        #expect(controller.tool == .rectangle)
+        #expect(controller.selection == current)
+        controller.lastSelectionKey = ActionKey(keyCode: 48, modifiers: 0)
+        try press(48, "\t", on: canvas)
+        #expect(controller.selection == display)
+        controller.undo()
+        #expect(controller.selection == current)
+        try press(53, "\u{1b}", on: canvas)
+        #expect(!controller.isPresented)
+        #expect(OverlayWindowController.storedLastSelection(defaults: defaults) == display)
+    }
+
+    @Test func testRestoreClipsToRealDisplaysAndIgnoresGapWithoutChangingSelection() throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let left = CGRect(x: -120, y: 0, width: 100, height: 100)
+        let right = CGRect(x: 20, y: 0, width: 100, height: 100)
+        let gap = CGRect(x: -20, y: 10, width: 40, height: 70)
+        let image = try makeTestImage(width: 100, height: 100)
+        let controller = OverlayWindowController(prepareUI: false, defaults: defaults)
+        controller.seedForTesting(frames: [DisplayFrame(frame: gap, image: image)], selection: gap)
+        controller.confirm(textOnly: false)
+        controller.seedForTesting(frames: [DisplayFrame(frame: left, image: image),
+                                           DisplayFrame(frame: right, image: image)], selection: left)
+        #expect(!controller.hasLastSelection)
+        #expect(!controller.handleLastSelectionKey())
+        #expect(controller.selection == left)
+        #expect(!controller.canUndo)
+        let across = CGRect(x: -45, y: 10, width: 115, height: 70)
+        #expect(SelectionGeometry.restored(across, on: [left, right]) == across.intersection(right))
+        let adjacent = left.offsetBy(dx: 40, dy: 0)
+        #expect(SelectionGeometry.restored(across, on: [adjacent, right]) == across)
+        #expect(SelectionGeometry.restored(across, on: [adjacent.offsetBy(dx: 0, dy: 60), right])
+                == across.intersection(right))
     }
 }
