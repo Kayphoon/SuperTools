@@ -83,6 +83,13 @@ struct RendererTests {
         #expect(result.height == 16)
     }
 
+    @Test func testSelectionJustOverPixelBudgetIsRejected() {
+        let selection = CGRect(x: 0, y: 0, width: 8000, height: 8000.5)
+        #expect(throws: CaptureError.invalidSelection) {
+            try AnnotationRenderer.render(frames: [], selection: selection, annotations: [])
+        }
+    }
+
     @Test func testEmptySelectionIsRejected() {
         #expect(throws: (any Error).self) {
             try AnnotationRenderer.render(frames: [], selection: .null, annotations: [])

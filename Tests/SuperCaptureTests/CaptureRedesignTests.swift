@@ -47,6 +47,53 @@ struct CaptureRedesignTests {
         return try #require(context.makeImage())
     }
 
+    @Test func testConfirmHighlightedFullScreenOnRetinaDisplay() throws {
+        let retina = CGRect(x: -1920, y: 0, width: 1920, height: 1080)
+        let primary = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let controller = OverlayWindowController(prepareUI: false)
+        controller.seedForTesting(frames: [
+            DisplayFrame(frame: primary, image: try makeTestImage(width: 1280, height: 720)),
+            DisplayFrame(frame: retina, image: try makeTestImage(width: 3840, height: 2160))
+        ], windowTargets: [retina])
+        var captured: CGImage?
+        controller.onCapture = { image, textOnly in
+            #expect(!textOnly)
+            captured = image
+        }
+        controller.onError = { Issue.record($0) }
+
+        controller.hover(at: CGPoint(x: -100, y: 100))
+        #expect(controller.selection.isNull)
+        #expect(controller.hoverWindow == retina)
+        controller.confirm(textOnly: false)
+
+        #expect(captured?.width == 3840)
+        #expect(captured?.height == 2160)
+        #expect(!controller.isPresented)
+    }
+
+    @Test func testConfirmWithoutTargetKeepsOverlayReadyForFullScreenDrag() throws {
+        let display = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let controller = OverlayWindowController(prepareUI: false)
+        controller.seedForTesting(frames: [
+            DisplayFrame(frame: display, image: try makeTestImage(width: 200, height: 100))
+        ])
+        var captured: CGImage?
+        controller.onCapture = { image, _ in captured = image }
+        controller.onError = { Issue.record($0) }
+
+        controller.confirm(textOnly: false)
+        #expect(captured == nil)
+        #expect(controller.isPresented)
+
+        controller.begin(at: CGPoint(x: 200, y: 100))
+        controller.end(at: .zero)
+        #expect(controller.selection == display)
+        controller.confirm(textOnly: false)
+        #expect(captured?.width == 200)
+        #expect(captured?.height == 100)
+    }
+
     // MARK: - P0: Re-selection undo stack
 
     @Test func testReselectOutsideRestoresSelectionAndAllAnnotationsInOneUndo() throws {
