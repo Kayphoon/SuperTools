@@ -99,8 +99,9 @@ public final class GlassSurfaceView: NSView {
             glass.style = (variant == .clear) ? .clear : .regular
             glass.cornerRadius = cornerRadius
             glass.tintColor = tintColor
-            if #available(macOS 27.0, *) {
-                glass.effectIsInteractive = isInteractive
+            // This property is public on macOS 27, but absent from the macOS 26 SDK.
+            if #available(macOS 27.0, *), glass.responds(to: NSSelectorFromString("setEffectIsInteractive:")) {
+                glass.setValue(isInteractive, forKey: "effectIsInteractive")
             }
             return
         }
