@@ -1,5 +1,6 @@
 import AppKit
 import Testing
+import SuperClipboard
 @testable import SuperTools
 
 struct SettingsAndMenuTests {
@@ -86,15 +87,16 @@ struct SettingsAndMenuTests {
         #expect(!delegate.isStatusMenuOpen)
     }
 
-    @Test @MainActor func permissionsSectionManagesScreenRecordingAccessibilityAndLaunchAtLogin() throws {
-        func findView<T: NSView>(id: String, as type: T.Type, in view: NSView) -> T? {
-            if let match = view as? T, match.accessibilityIdentifier() == id { return match }
-            for subview in view.subviews {
-                if let match = findView(id: id, as: type, in: subview) { return match }
-            }
-            return nil
+    @MainActor
+    private func findView<T: NSView>(id: String, as type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T, match.accessibilityIdentifier() == id { return match }
+        for subview in view.subviews {
+            if let match = findView(id: id, as: type, in: subview) { return match }
         }
+        return nil
+    }
 
+    @Test @MainActor func permissionsSectionManagesScreenRecordingAccessibilityAndLaunchAtLogin() throws {
         func collectLabels(in view: NSView) -> [String] {
             var texts: [String] = []
             if let field = view as? NSTextField, !field.stringValue.isEmpty {
@@ -460,6 +462,67 @@ struct SettingsAndMenuTests {
         let live = InitialPermissionsSetup.live(isHosted: { false }, launchAtLogin: .live, defaults: defaults)
         #expect(live.runIfNeeded().skipped)
         #expect(!defaults.bool(forKey: InitialPermissionsSetup.completedKey))
+    }
+
+    @Test @MainActor func kindSwitchWaitsForConfirmationAndKeepsDraftsSeparate() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try ClipboardStore(directory: directory, limitMode: .space)
+        for index in 0..<800 { store.recordText("row \(index)") }
+        let original = store.entries.map(\.id)
+        let panel = SettingsPanel()
+        panel.storageProvider = { store.storageUsage() }
+        var applied: [NativeSettings] = []
+        panel.onApply = { settings in
+            applied.append(settings)
+            try store.setLimits(mode: settings.clipboardLimitMode, historyLimit: settings.clipboardHistoryLimit,
+                                storageLimitMB: settings.clipboardStorageLimitMB,
+                                textLimit: settings.clipboardTextLimit, imageLimit: settings.clipboardImageLimit)
+        }
+        panel.selectClipboardSection()
+        let root = try #require(panel.window?.contentView)
+        let text = try #require(findView(id: "clipboard.text.count", as: NSTextField.self, in: root))
+        let textSwitch = try #require(findView(id: "clipboard.text.switch", as: NSSwitch.self, in: root))
+        let textApply = try #require(findView(id: "clipboard.text.apply", as: NSButton.self, in: root))
+        let image = try #require(findView(id: "clipboard.image.count", as: NSTextField.self, in: root))
+        let imageSwitch = try #require(findView(id: "clipboard.image.switch", as: NSSwitch.self, in: root))
+        let imageApply = try #require(findView(id: "clipboard.image.apply", as: NSButton.self, in: root))
+
+        #expect(text.isEnabled && text.isEditable && image.isEnabled && image.isEditable)
+        #expect(textSwitch.state == .off && !textApply.isEnabled)
+        textSwitch.performClick(nil)
+        #expect(text.integerValue >= 800)
+        #expect(textApply.isEnabled)
+        #expect(applied.isEmpty)
+        #expect(store.entries.map(\.id) == original)
+
+        // Cancel, then enter a larger target before switching on again.
+        textSwitch.performClick(nil)
+        text.stringValue = "1000"
+        panel.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: text))
+        textSwitch.performClick(nil)
+        #expect(text.stringValue == "1000")
+        #expect(applied.isEmpty)
+
+        image.stringValue = "50"
+        imageSwitch.performClick(nil)
+        imageApply.performClick(nil)
+        #expect(applied.count == 1)
+        #expect(applied.last?.clipboardTextLimit.isEnabled == false)
+        #expect(applied.last?.clipboardImageLimit == ClipboardKindLimit(isEnabled: true, count: 50))
+        #expect(textSwitch.state == .on && text.stringValue == "1000")
+        textApply.performClick(nil)
+        #expect(applied.last?.clipboardTextLimit == ClipboardKindLimit(isEnabled: true, count: 1000))
+        #expect(store.entries.map(\.id) == original)
+
+        text.stringValue = "200"
+        panel.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: text))
+        #expect(applied.count == 2)
+        #expect(store.entries.map(\.id) == original)
+        let handled = panel.control(text, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        #expect(handled)
+        #expect(store.entries.map(\.id) == Array(original.prefix(200)))
+        #expect(applied.last?.clipboardImageLimit == ClipboardKindLimit(isEnabled: true, count: 50))
     }
 
     @Test @MainActor func settingsPanelSwitchesLimitModesAndClampsDirectNumericEdits() throws {

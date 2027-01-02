@@ -255,6 +255,29 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         }
     }
 
+    @MainActor
+    private final class KindLimitEditor {
+        let key: WritableKeyPath<NativeSettings, ClipboardKindLimit>
+        let capsule = EditableLimitCapsule()
+        let toggle = NSSwitch()
+        let apply = NSButton(title: "应用", target: nil, action: nil)
+        // Drafts stay local even when another setting causes a full refresh.
+        var draft: KindLimitDraft?
+
+        init(_ key: WritableKeyPath<NativeSettings, ClipboardKindLimit>) {
+            self.key = key
+        }
+
+        func refresh(_ saved: ClipboardKindLimit) {
+            let enabled = draft?.isEnabled ?? saved.isEnabled
+            toggle.state = enabled ? .on : .off
+            apply.isEnabled = enabled && draft != nil
+            if capsule.field.currentEditor() == nil {
+                capsule.field.stringValue = draft?.text ?? String(saved.recentCount)
+            }
+        }
+    }
+
     /// One figure on the key-press page: symbol and name, the number, a quiet note.
     private final class MetricTile: PaperView {
         private let name: String
@@ -474,10 +497,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private let limitRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
     private let limitCapsule = EditableLimitCapsule()
     private let limitStepper = NSStepper()
-    private let textLimitSwitch = NSSwitch()
-    private let imageLimitSwitch = NSSwitch()
-    private let textLimitCapsule = EditableLimitCapsule()
-    private let imageLimitCapsule = EditableLimitCapsule()
+    private let textLimit = KindLimitEditor(\.clipboardTextLimit)
+    private let imageLimit = KindLimitEditor(\.clipboardImageLimit)
     private let storageRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
     private let storageBytesLabel = NSTextField(labelWithString: "")
     private let storageBar = StorageBarView()
@@ -1031,8 +1052,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             row(titleLabel: limitRowTitleLabel,
                 footnoteLabel: limitRowFootnoteLabel,
                 control: buildLimitControl()),
-            kindLimitRow("文字保留条数", toggle: textLimitSwitch, capsule: textLimitCapsule),
-            kindLimitRow("图片保留条数", toggle: imageLimitSwitch, capsule: imageLimitCapsule),
+            kindLimitRow("文字保留条数", id: "clipboard.text", editor: textLimit),
+            kindLimitRow("图片保留条数", id: "clipboard.image", editor: imageLimit),
             row(titleLabel: storageTitle,
                 footnoteLabel: storageRowFootnoteLabel,
                 control: storageStack),
@@ -1042,18 +1063,23 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         ])
     }
 
-    private func kindLimitRow(_ title: String, toggle: NSSwitch, capsule: EditableLimitCapsule) -> NSView {
-        toggle.target = self
-        toggle.action = #selector(toggleKindLimit(_:))
-        toggle.setAccessibilityLabel("启用\(title)上限")
-        capsule.unitLabel.stringValue = "条"
-        capsule.field.delegate = self
-        capsule.field.setAccessibilityLabel(title)
-        let controls = NSStackView(views: [capsule, toggle])
+    private func kindLimitRow(_ title: String, id: String, editor: KindLimitEditor) -> NSView {
+        editor.toggle.target = self
+        editor.toggle.action = #selector(toggleKindLimit(_:))
+        editor.toggle.setAccessibilityLabel("启用\(title)上限")
+        editor.toggle.setAccessibilityIdentifier("\(id).switch")
+        editor.capsule.unitLabel.stringValue = "条"
+        editor.capsule.field.delegate = self
+        editor.capsule.field.setAccessibilityLabel(title)
+        editor.capsule.field.setAccessibilityIdentifier("\(id).count")
+        editor.apply.setAccessibilityLabel("应用\(title)上限")
+        editor.apply.setAccessibilityIdentifier("\(id).apply")
+        let button = recordButton(editor.apply, action: #selector(applyKindLimit(_:)))
+        let controls = NSStackView(views: [editor.capsule, button, editor.toggle])
         controls.orientation = .horizontal
         controls.alignment = .centerY
         controls.spacing = 8
-        return row(label: title, footnote: "开启后只保留最近指定条数（1–5000），超出后删除最旧记录。",
+        return row(label: title, footnote: "开启后按回车或点应用（1–5000 条），超出即删除最旧记录。",
                    control: controls)
     }
 
@@ -1301,8 +1327,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         persistenceSwitch.state = settings.imagePersistenceEnabled ? .on : .off
         limitModeControl.select(settings.clipboardLimitMode, notify: false)
         refreshLimitRow()
-        refreshKindLimit(settings.clipboardTextLimit, toggle: textLimitSwitch, capsule: textLimitCapsule)
-        refreshKindLimit(settings.clipboardImageLimit, toggle: imageLimitSwitch, capsule: imageLimitCapsule)
+        textLimit.refresh(settings.clipboardTextLimit)
+        imageLimit.refresh(settings.clipboardImageLimit)
         refreshStorage()
         refreshProtection()
         refreshKeystrokes()
@@ -1682,22 +1708,46 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         statusLabel.stringValue = LaunchAtLoginError.requiresApproval.localizedDescription
     }
 
-    private func refreshKindLimit(_ limit: ClipboardKindLimit, toggle: NSSwitch, capsule: EditableLimitCapsule) {
-        toggle.state = limit.isEnabled ? .on : .off
-        capsule.field.isEnabled = limit.isEnabled
-        capsule.alphaValue = limit.isEnabled ? 1 : 0.65
-        if capsule.field.currentEditor() == nil {
-            capsule.field.stringValue = "\(limit.recentCount)"
+    @objc private func toggleKindLimit(_ sender: NSSwitch) {
+        let editor = sender === textLimit.toggle ? textLimit : imageLimit
+        let enabled = sender.state == .on
+        window?.makeFirstResponder(nil)
+        let saved = settings[keyPath: editor.key]
+        if enabled {
+            let usage = storageProvider?()
+            let existing = editor === textLimit ? usage?.textEntries : usage?.imageEntries
+            editor.draft = .opening(editor.capsule.field.stringValue, saved: saved, existing: existing ?? 0)
+            editor.refresh(saved)
+            statusLabel.textColor = .secondaryLabelColor
+            statusLabel.stringValue = "尚未应用，请确认保留条数。"
+            return
+        }
+
+        editor.draft = nil
+        if saved.isEnabled {
+            var updated = settings
+            updated[keyPath: editor.key].isEnabled = false
+            applyUpdatedSettings(updated, message: "")
+        } else {
+            editor.refresh(saved)
+            statusLabel.stringValue = ""
         }
     }
 
-    @objc private func toggleKindLimit(_ sender: NSSwitch) {
-        let enabled = sender.state == .on
+    @objc private func applyKindLimit(_ sender: NSButton) {
+        let editor = sender === textLimit.apply ? textLimit : imageLimit
         window?.makeFirstResponder(nil)
-        let keyPath = sender === textLimitSwitch ? \NativeSettings.clipboardTextLimit : \NativeSettings.clipboardImageLimit
+        updateDraft(editor, text: editor.capsule.field.stringValue)
+        guard let draft = editor.draft, draft.isEnabled else { return }
+        guard let confirmed = draft.confirmedLimit else {
+            statusLabel.textColor = .systemRed
+            statusLabel.stringValue = "请输入 1–5000 之间的整数。"
+            return
+        }
+        editor.draft = nil
         var updated = settings
-        updated[keyPath: keyPath].isEnabled = enabled
-        applyUpdatedSettings(updated, message: "")
+        updated[keyPath: editor.key] = confirmed
+        applyUpdatedSettings(updated, message: "已应用保留条数。")
     }
 
     func applyLimitMode(_ mode: ClipboardLimitMode) {
@@ -1753,7 +1803,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     }
 
     private func endLimitEditing(commit: Bool) {
-        let editingKindLimit = [textLimitCapsule, imageLimitCapsule].contains { $0.field.currentEditor() != nil }
+        let editingKindLimit = [textLimit.capsule, imageLimit.capsule].contains { $0.field.currentEditor() != nil }
         guard isEditingLimitField || editingKindLimit else { return }
         if !commit { revertingLimitField = true }
         window?.makeFirstResponder(nil)
@@ -1764,7 +1814,7 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
 
     func controlTextDidBeginEditing(_ obj: Notification) {
         guard let field = obj.object as? NSTextField,
-              let capsule = [limitCapsule, textLimitCapsule, imageLimitCapsule].first(where: { $0.field === field }) else { return }
+              let capsule = [limitCapsule, textLimit.capsule, imageLimit.capsule].first(where: { $0.field === field }) else { return }
         stopRecording()
         capsule.setFocused(true)
     }
@@ -1776,39 +1826,39 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             if !revertingLimitField { commitLimitText(field.stringValue) }
             return
         }
-        guard field === textLimitCapsule.field || field === imageLimitCapsule.field else { return }
-        let isText = field === textLimitCapsule.field
-        let capsule = isText ? textLimitCapsule : imageLimitCapsule
-        capsule.setFocused(false)
-        guard !revertingLimitField else { return }
-        let keyPath = isText ? \NativeSettings.clipboardTextLimit : \NativeSettings.clipboardImageLimit
-        let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let limit = settings[keyPath: keyPath]
-        guard limit.isEnabled else { return }
-        guard let value = Int(raw) else {
-            field.stringValue = "\(limit.recentCount)"
-            statusLabel.textColor = .systemRed
-            statusLabel.stringValue = "请输入 1–5000 之间的整数。"
-            return
-        }
-        var updated = settings
-        updated[keyPath: keyPath].recentCount = value
-        let count = updated[keyPath: keyPath].recentCount
-        applyUpdatedSettings(updated, message: value == count ? "" : "已调整至允许范围（\(count) 条）")
-        field.stringValue = "\(settings[keyPath: keyPath].recentCount)"
+        guard let editor = kindEditor(for: field) else { return }
+        editor.capsule.setFocused(false)
+        if !revertingLimitField { updateDraft(editor, text: field.stringValue) }
+    }
+
+    private func kindEditor(for control: NSControl) -> KindLimitEditor? {
+        [textLimit, imageLimit].first { $0.capsule.field === control }
+    }
+
+    private func updateDraft(_ editor: KindLimitEditor, text: String) {
+        let saved = settings[keyPath: editor.key]
+        let enabled = editor.toggle.state == .on
+        editor.draft = enabled == saved.isEnabled && text == String(saved.recentCount)
+            ? nil : KindLimitDraft(isEnabled: enabled, text: text)
+        editor.apply.isEnabled = enabled && editor.draft != nil
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, let editor = kindEditor(for: field) else { return }
+        updateDraft(editor, text: field.stringValue)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if control === textLimitCapsule.field || control === imageLimitCapsule.field {
+        if let editor = kindEditor(for: control) {
             switch commandSelector {
             case #selector(NSResponder.insertNewline(_:)):
-                window?.makeFirstResponder(nil)
+                applyKindLimit(editor.apply)
                 return true
             case #selector(NSResponder.cancelOperation(_:)):
-                revertingLimitField = true
-                window?.makeFirstResponder(nil)
-                revertingLimitField = false
-                refreshUI()
+                endLimitEditing(commit: false)
+                editor.draft = nil
+                editor.refresh(settings[keyPath: editor.key])
+                statusLabel.stringValue = ""
                 return true
             default:
                 return false
@@ -1967,6 +2017,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
 
     func windowWillClose(_ notification: Notification) {
         endLimitEditing(commit: true)
+        textLimit.draft = nil
+        imageLimit.draft = nil
         stopRecording()
         refreshUI()
     }

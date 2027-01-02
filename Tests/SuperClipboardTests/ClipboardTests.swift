@@ -146,6 +146,44 @@ struct ClipboardTests {
         #expect(restored.entries.filter { $0.kind == .image }.map(\.id) == [newImage])
     }
 
+    @Test @MainActor func confirmedKindLimitsOnlyRemoveExcessEntriesAndTheirOwnFiles() throws {
+        let directory = temporaryDirectory()
+        defer { cleanup(directory) }
+        let store = try ClipboardStore(directory: directory, limitMode: .space)
+        // Seed in memory so the test doesn't rewrite the disk index 800 times.
+        let texts = (0..<800).map { "note \($0)" }
+        for text in texts { store.recordText(text) }
+        try store.setImagePersistenceEnabled(true)
+        try store.recordImage(image(1))
+        let older = try #require(store.entries.first?.imageURL)
+        try store.recordImage(image(2))
+        let newer = try #require(store.entries.first?.imageURL)
+        let olderPNG = try Data(contentsOf: older)
+        let newerPNG = try Data(contentsOf: newer)
+
+        try store.setLimits(mode: .space, historyLimit: 200, storageLimitMB: 200,
+                            textLimit: .init(isEnabled: true, count: 1000))
+        #expect(store.entries.compactMap(\.text) == Array(texts.reversed()))
+        #expect(store.entries.compactMap(\.imageURL) == [newer, older])
+
+        try store.setLimits(mode: .space, historyLimit: 200, storageLimitMB: 200,
+                            textLimit: .init(isEnabled: true, count: 200))
+        let retainedTexts = Array(texts.suffix(200).reversed())
+        #expect(store.entries.compactMap(\.text) == retainedTexts)
+        #expect(store.entries.compactMap(\.imageURL) == [newer, older])
+        #expect(try Data(contentsOf: older) == olderPNG)
+        #expect(try Data(contentsOf: newer) == newerPNG)
+
+        try store.setLimits(mode: .space, historyLimit: 200, storageLimitMB: 200,
+                            imageLimit: .init(isEnabled: true, count: 1))
+        #expect(store.entries.compactMap(\.text) == retainedTexts)
+        #expect(store.entries.compactMap(\.imageURL) == [newer])
+        #expect(!FileManager.default.fileExists(atPath: older.path))
+        #expect(try Data(contentsOf: newer) == newerPNG)
+        let restored = try ClipboardStore(directory: directory, limitMode: .space)
+        #expect(restored.entries.map(\.id) == store.entries.map(\.id))
+    }
+
     @Test func testRaisedLimitSurvivesPersistenceRestoreAndReportUsage() async throws {
         try await MainActor.run {
             let directory = temporaryDirectory()
