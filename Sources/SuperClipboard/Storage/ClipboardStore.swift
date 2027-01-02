@@ -61,6 +61,26 @@ public enum ClipboardLimits {
     }
 }
 
+public struct ClipboardKindLimit: Codable, Equatable, Sendable {
+    public static let range = 1...ClipboardLimits.range.upperBound
+    public var isEnabled: Bool
+    private var count: Int
+
+    public var recentCount: Int {
+        get { Self.clamped(count) }
+        set { count = Self.clamped(newValue) }
+    }
+
+    public init(isEnabled: Bool = false, count: Int = ClipboardLimits.defaultLimit) {
+        self.isEnabled = isEnabled
+        self.count = Self.clamped(count)
+    }
+
+    private static func clamped(_ count: Int) -> Int {
+        min(max(count, range.lowerBound), range.upperBound)
+    }
+}
+
 @MainActor
 public final class ClipboardStore {
     public private(set) var entries: [ClipboardEntry] = []
@@ -68,6 +88,8 @@ public final class ClipboardStore {
     public private(set) var limitMode: ClipboardLimitMode
     public private(set) var maxEntries: Int
     public private(set) var storageLimitMB: Int
+    private var textLimit: ClipboardKindLimit
+    private var imageLimit: ClipboardKindLimit
     public var onError: ((Error) -> Void)?
     /// Internal overrides used by unit tests to exercise byte-budget boundaries
     /// without allocating tens of megabytes of synthetic fixtures.
@@ -107,7 +129,11 @@ public final class ClipboardStore {
     public init(directory: URL,
                 limitMode: ClipboardLimitMode = .count,
                 historyLimit: Int = ClipboardLimits.defaultLimit,
-                storageLimitMB: Int = ClipboardLimits.defaultStorageLimitMB) throws {
+                storageLimitMB: Int = ClipboardLimits.defaultStorageLimitMB,
+                textLimit: ClipboardKindLimit = .init(),
+                imageLimit: ClipboardKindLimit = .init()) throws {
+        self.textLimit = textLimit
+        self.imageLimit = imageLimit
         self.limitMode = limitMode
         maxEntries = ClipboardLimits.clamped(historyLimit)
         self.storageLimitMB = ClipboardLimits.clampedStorageMB(storageLimitMB)
@@ -173,7 +199,10 @@ public final class ClipboardStore {
 
     /// Applies the active retention mode and limits, reconciling immediately so
     /// switching modes or lowering a cap trims oldest entries right away.
-    public func setLimits(mode: ClipboardLimitMode, historyLimit: Int, storageLimitMB: Int) throws {
+    public func setLimits(mode: ClipboardLimitMode, historyLimit: Int, storageLimitMB: Int,
+                          textLimit: ClipboardKindLimit? = nil, imageLimit: ClipboardKindLimit? = nil) throws {
+        self.textLimit = textLimit ?? self.textLimit
+        self.imageLimit = imageLimit ?? self.imageLimit
         self.limitMode = mode
         self.maxEntries = ClipboardLimits.clamped(historyLimit)
         self.storageLimitMB = ClipboardLimits.clampedStorageMB(storageLimitMB)
@@ -361,6 +390,23 @@ public final class ClipboardStore {
     public func prune() throws { try reconcile() }
 
     private func reconcile() throws {
+        if textLimit.isEnabled || imageLimit.isEnabled {
+            var keptText = 0
+            var keptImages = 0
+            let textCap = textLimit.recentCount
+            let imageCap = imageLimit.recentCount
+            // Entries are already ordered most recent first, including re-copies.
+            entries.removeAll { entry in
+                switch entry.kind {
+                case .text:
+                    keptText += 1
+                    return textLimit.isEnabled && keptText > textCap
+                case .image:
+                    keptImages += 1
+                    return imageLimit.isEnabled && keptImages > imageCap
+                }
+            }
+        }
         let entryCap = effectiveEntryLimit
         if entries.count > entryCap {
             entries.removeLast(entries.count - entryCap)

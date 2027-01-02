@@ -474,6 +474,10 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     private let limitRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
     private let limitCapsule = EditableLimitCapsule()
     private let limitStepper = NSStepper()
+    private let textLimitSwitch = NSSwitch()
+    private let imageLimitSwitch = NSSwitch()
+    private let textLimitCapsule = EditableLimitCapsule()
+    private let imageLimitCapsule = EditableLimitCapsule()
     private let storageRowFootnoteLabel = NSTextField(wrappingLabelWithString: "")
     private let storageBytesLabel = NSTextField(labelWithString: "")
     private let storageBar = StorageBarView()
@@ -547,7 +551,11 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
 
     /// The figures and the graph need more height than the other pages.
     private static func contentSize(for section: Section) -> NSSize {
-        NSSize(width: 680, height: section == .keystrokes ? 640 : 470)
+        switch section {
+        case .keystrokes: return NSSize(width: 680, height: 640)
+        case .clipboard: return NSSize(width: 680, height: 580)
+        default: return NSSize(width: 680, height: 470)
+        }
     }
 
     /// Resizes around the top-left corner, so the sidebar stays under the pointer,
@@ -1023,6 +1031,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
             row(titleLabel: limitRowTitleLabel,
                 footnoteLabel: limitRowFootnoteLabel,
                 control: buildLimitControl()),
+            kindLimitRow("文字保留条数", toggle: textLimitSwitch, capsule: textLimitCapsule),
+            kindLimitRow("图片保留条数", toggle: imageLimitSwitch, capsule: imageLimitCapsule),
             row(titleLabel: storageTitle,
                 footnoteLabel: storageRowFootnoteLabel,
                 control: storageStack),
@@ -1030,6 +1040,21 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
                 footnote: "密码管理器等标记为隐藏或临时的内容不会进入历史，数据不离开这台 Mac。",
                 control: NSView())
         ])
+    }
+
+    private func kindLimitRow(_ title: String, toggle: NSSwitch, capsule: EditableLimitCapsule) -> NSView {
+        toggle.target = self
+        toggle.action = #selector(toggleKindLimit(_:))
+        toggle.setAccessibilityLabel("启用\(title)上限")
+        capsule.unitLabel.stringValue = "条"
+        capsule.field.delegate = self
+        capsule.field.setAccessibilityLabel(title)
+        let controls = NSStackView(views: [capsule, toggle])
+        controls.orientation = .horizontal
+        controls.alignment = .centerY
+        controls.spacing = 8
+        return row(label: title, footnote: "开启后只保留最近指定条数（1–5000），超出后删除最旧记录。",
+                   control: controls)
     }
 
     /// Page title with the on/off switch at the far end of the same line.
@@ -1276,6 +1301,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         persistenceSwitch.state = settings.imagePersistenceEnabled ? .on : .off
         limitModeControl.select(settings.clipboardLimitMode, notify: false)
         refreshLimitRow()
+        refreshKindLimit(settings.clipboardTextLimit, toggle: textLimitSwitch, capsule: textLimitCapsule)
+        refreshKindLimit(settings.clipboardImageLimit, toggle: imageLimitSwitch, capsule: imageLimitCapsule)
         refreshStorage()
         refreshProtection()
         refreshKeystrokes()
@@ -1655,6 +1682,24 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
         statusLabel.stringValue = LaunchAtLoginError.requiresApproval.localizedDescription
     }
 
+    private func refreshKindLimit(_ limit: ClipboardKindLimit, toggle: NSSwitch, capsule: EditableLimitCapsule) {
+        toggle.state = limit.isEnabled ? .on : .off
+        capsule.field.isEnabled = limit.isEnabled
+        capsule.alphaValue = limit.isEnabled ? 1 : 0.65
+        if capsule.field.currentEditor() == nil {
+            capsule.field.stringValue = "\(limit.recentCount)"
+        }
+    }
+
+    @objc private func toggleKindLimit(_ sender: NSSwitch) {
+        let enabled = sender.state == .on
+        window?.makeFirstResponder(nil)
+        let keyPath = sender === textLimitSwitch ? \NativeSettings.clipboardTextLimit : \NativeSettings.clipboardImageLimit
+        var updated = settings
+        updated[keyPath: keyPath].isEnabled = enabled
+        applyUpdatedSettings(updated, message: "")
+    }
+
     func applyLimitMode(_ mode: ClipboardLimitMode) {
         stopRecording()
         endLimitEditing(commit: true)
@@ -1708,7 +1753,8 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     }
 
     private func endLimitEditing(commit: Bool) {
-        guard isEditingLimitField else { return }
+        let editingKindLimit = [textLimitCapsule, imageLimitCapsule].contains { $0.field.currentEditor() != nil }
+        guard isEditingLimitField || editingKindLimit else { return }
         if !commit { revertingLimitField = true }
         window?.makeFirstResponder(nil)
         revertingLimitField = false
@@ -1717,19 +1763,57 @@ final class SettingsPanel: NSWindowController, NSWindowDelegate, NSTextFieldDele
     // MARK: - NSTextFieldDelegate
 
     func controlTextDidBeginEditing(_ obj: Notification) {
-        guard (obj.object as? NSTextField) === limitCapsule.field else { return }
+        guard let field = obj.object as? NSTextField,
+              let capsule = [limitCapsule, textLimitCapsule, imageLimitCapsule].first(where: { $0.field === field }) else { return }
         stopRecording()
-        limitCapsule.setFocused(true)
+        capsule.setFocused(true)
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
-        guard (obj.object as? NSTextField) === limitCapsule.field else { return }
-        limitCapsule.setFocused(false)
+        guard let field = obj.object as? NSTextField else { return }
+        if field === limitCapsule.field {
+            limitCapsule.setFocused(false)
+            if !revertingLimitField { commitLimitText(field.stringValue) }
+            return
+        }
+        guard field === textLimitCapsule.field || field === imageLimitCapsule.field else { return }
+        let isText = field === textLimitCapsule.field
+        let capsule = isText ? textLimitCapsule : imageLimitCapsule
+        capsule.setFocused(false)
         guard !revertingLimitField else { return }
-        commitLimitText(limitCapsule.field.stringValue)
+        let keyPath = isText ? \NativeSettings.clipboardTextLimit : \NativeSettings.clipboardImageLimit
+        let raw = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = settings[keyPath: keyPath]
+        guard limit.isEnabled else { return }
+        guard let value = Int(raw) else {
+            field.stringValue = "\(limit.recentCount)"
+            statusLabel.textColor = .systemRed
+            statusLabel.stringValue = "请输入 1–5000 之间的整数。"
+            return
+        }
+        var updated = settings
+        updated[keyPath: keyPath].recentCount = value
+        let count = updated[keyPath: keyPath].recentCount
+        applyUpdatedSettings(updated, message: value == count ? "" : "已调整至允许范围（\(count) 条）")
+        field.stringValue = "\(settings[keyPath: keyPath].recentCount)"
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if control === textLimitCapsule.field || control === imageLimitCapsule.field {
+            switch commandSelector {
+            case #selector(NSResponder.insertNewline(_:)):
+                window?.makeFirstResponder(nil)
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                revertingLimitField = true
+                window?.makeFirstResponder(nil)
+                revertingLimitField = false
+                refreshUI()
+                return true
+            default:
+                return false
+            }
+        }
         guard control === limitCapsule.field else { return false }
         switch commandSelector {
         case #selector(NSResponder.insertNewline(_:)):

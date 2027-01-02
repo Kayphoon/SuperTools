@@ -120,6 +120,8 @@ struct NativeSettings: Codable, Equatable {
     /// Entry-count cap (20–5000, default 200, images and texts counted together)
     /// used when `clipboardLimitMode == .count`.
     var clipboardHistoryLimit = ClipboardLimits.defaultLimit
+    var clipboardTextLimit = ClipboardKindLimit()
+    var clipboardImageLimit = ClipboardKindLimit()
     var imageKey: ActionKey = .imageDefault
     var textKey: ActionKey = .textDefault
     /// Paste the selected history entry straight into the app the panel was opened
@@ -168,6 +170,9 @@ struct NativeSettings: Codable, Equatable {
              clipboardLimitMode, clipboardStorageLimitMB, clipboardHistoryLimit,
              imageKey, textKey, pasteOnSelect, keepMenusOpen, hideMenuBarIcon, autoCheckUpdates, autoDownloadUpdates,
              keystrokeStatsEnabled, hideProtectionOverride
+        // Earlier builds used clipboardTextLimit and clipboardImageLimit for bare integers.
+        case clipboardTextLimit = "clipboardTextRetention"
+        case clipboardImageLimit = "clipboardImageRetention"
     }
 
     init() {}
@@ -209,6 +214,8 @@ struct NativeSettings: Codable, Equatable {
         captureShortcut = try container.decodeIfPresent(NativeShortcut.self, forKey: .captureShortcut) ?? .capture
         historyShortcut = try container.decodeIfPresent(NativeShortcut.self, forKey: .historyShortcut) ?? .history
         imagePersistenceEnabled = try container.decodeIfPresent(Bool.self, forKey: .imagePersistenceEnabled) ?? false
+        clipboardTextLimit = try container.decodeIfPresent(ClipboardKindLimit.self, forKey: .clipboardTextLimit) ?? .init()
+        clipboardImageLimit = try container.decodeIfPresent(ClipboardKindLimit.self, forKey: .clipboardImageLimit) ?? .init()
         let decodedMode = try container.decodeIfPresent(ClipboardLimitMode.self, forKey: .clipboardLimitMode)
         let decodedHistoryLimit = try container.decodeIfPresent(Int.self, forKey: .clipboardHistoryLimit)
         let decodedStorageLimitMB = try container.decodeIfPresent(Int.self, forKey: .clipboardStorageLimitMB)
