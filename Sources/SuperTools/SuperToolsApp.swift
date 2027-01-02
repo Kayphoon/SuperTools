@@ -133,7 +133,9 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let store = try ClipboardStore(directory: storeDirectory,
                                            limitMode: settings.clipboardLimitMode,
                                            historyLimit: settings.clipboardHistoryLimit,
-                                           storageLimitMB: settings.clipboardStorageLimitMB)
+                                           storageLimitMB: settings.clipboardStorageLimitMB,
+                                           textLimit: settings.clipboardTextLimit,
+                                           imageLimit: settings.clipboardImageLimit)
             self.store = store
             if hasPersistedSettings {
                 try store.setImagePersistenceEnabled(settings.imagePersistenceEnabled)
@@ -364,7 +366,9 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         try keys.configure(capture: configuration.captureShortcut, history: configuration.historyShortcut) {
             try store.setLimits(mode: configuration.clipboardLimitMode,
                                 historyLimit: configuration.clipboardHistoryLimit,
-                                storageLimitMB: configuration.clipboardStorageLimitMB)
+                                storageLimitMB: configuration.clipboardStorageLimitMB,
+                                textLimit: configuration.clipboardTextLimit,
+                                imageLimit: configuration.clipboardImageLimit)
             try store.setImagePersistenceEnabled(configuration.imagePersistenceEnabled)
         }
         hotKeysRegistered = true
