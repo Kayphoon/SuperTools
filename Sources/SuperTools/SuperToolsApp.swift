@@ -114,34 +114,14 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         do {
             let settingsStore = try SettingsStore()
-            self.settingsStore = settingsStore
-            let hasPersistedSettings = FileManager.default.fileExists(atPath: settingsStore.fileURL.path)
-            if hasPersistedSettings, let loaded = try? settingsStore.load() {
-                settings = loaded
-                if !isHosted { settings.resolveMenuConflicts() }
-            }
             let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
                                                      appropriateFor: nil, create: false)
-            // macOS puts Vision's compiled-model cache in the bundle-id cache directory
-            // (`com.supertools.app/com.apple.e5rt.e5bundlecache`), so the clipboard store
-            // keeps its own subdirectory. The store deletes everything it does not own
-            // when it reconciles; pointed at the parent, that used to remove the model
-            // cache on every launch and make each one pay the ~13 s recogniser load.
             let cacheRoot = caches.appendingPathComponent("com.supertools.app", isDirectory: true)
-            let storeDirectory = cacheRoot.appendingPathComponent("clipboard", isDirectory: true)
-            Self.migrateLegacyCache(from: cacheRoot, into: storeDirectory)
-            let store = try ClipboardStore(directory: storeDirectory,
-                                           limitMode: settings.clipboardLimitMode,
-                                           historyLimit: settings.clipboardHistoryLimit,
-                                           storageLimitMB: settings.clipboardStorageLimitMB,
-                                           textLimit: settings.clipboardTextLimit,
-                                           imageLimit: settings.clipboardImageLimit)
+            let (loaded, store) = try Self.loadClipboard(settingsStore: settingsStore, cacheRoot: cacheRoot)
+            self.settingsStore = settingsStore
+            settings = loaded
+            if !isHosted { settings.resolveMenuConflicts() }
             self.store = store
-            if hasPersistedSettings {
-                try store.setImagePersistenceEnabled(settings.imagePersistenceEnabled)
-            } else {
-                settings.imagePersistenceEnabled = store.imagePersistenceEnabled
-            }
             let monitor = PasteboardMonitor(store: store)
             self.monitor = monitor
             store.onError = { [weak self] error in self?.show(error) }
@@ -306,6 +286,13 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             // of the process for anyone who never captures a screenshot.
         } catch {
             fputs("SuperTools: \(error.localizedDescription)\n", stderr)
+            if !isHosted, settingsStore == nil {
+                let alert = NSAlert()
+                alert.messageText = "无法载入设置或剪贴板历史，SuperTools 将退出"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "退出")
+                alert.runModal()
+            }
             NSApp.terminate(nil)
         }
     }
@@ -397,6 +384,31 @@ final class CaptureAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         updater?.preferencesChanged(check: settings.autoCheckUpdates, download: settings.autoDownloadUpdates)
         settingsPanel?.update(settings: settings)
         history?.reload()
+    }
+
+    static func loadClipboard(settingsStore: SettingsStore, cacheRoot: URL) throws
+        -> (settings: NativeSettings, store: ClipboardStore) {
+        // Opening an index already reconciles limits and removes files. Fail before
+        // touching the cache if settings are unreadable or invalid. Only a missing
+        // settings file may inherit persistence from a pre-existing history index.
+        let persisted = try settingsStore.loadIfPresent()
+        var settings = persisted ?? NativeSettings()
+        let restoreHistory = persisted?.imagePersistenceEnabled ?? true
+        // Keep Vision's compiled models in the parent outside clipboard cleanup.
+        let directory = cacheRoot.appendingPathComponent("clipboard", isDirectory: true)
+        if restoreHistory { migrateLegacyCache(from: cacheRoot, into: directory) }
+        let store = try ClipboardStore(directory: directory,
+                                       limitMode: settings.clipboardLimitMode,
+                                       historyLimit: settings.clipboardHistoryLimit,
+                                       storageLimitMB: settings.clipboardStorageLimitMB,
+                                       textLimit: settings.clipboardTextLimit,
+                                       imageLimit: settings.clipboardImageLimit,
+                                       restoreHistory: restoreHistory)
+        if settings.imagePersistenceEnabled {
+            try store.setImagePersistenceEnabled(true)
+        }
+        settings.imagePersistenceEnabled = store.imagePersistenceEnabled
+        return (settings, store)
     }
 
     /// History used to live directly beside macOS's own caches in the bundle-id

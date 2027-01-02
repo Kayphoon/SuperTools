@@ -284,7 +284,7 @@ struct NativeSettings: Codable, Equatable {
 private struct StoredSettings: Codable {
     /// 1: Space copies the image and Return the text (was the reverse), and
     /// picking a history entry pastes it (was copy only).
-    /// 2: ⇧R restores the previous capture. Bare R is the rectangle tool.
+    /// 2: ⇧R restores the previous capture. Return and keypad Enter now share a binding.
     static let currentDefaultsRevision = 2
 
     private enum CodingKeys: String, CodingKey { case defaultsRevision }
@@ -307,12 +307,23 @@ private struct StoredSettings: Codable {
             }
             settings.pasteOnSelect = true
         }
-        if revision < 2,
-           settings.lastSelectionKey == .rectangleKey ||
-           !settings.lastSelectionKey.canRestoreSelection(imageKey: settings.imageKey, textKey: settings.textKey) {
+        if revision < 2 {
+            // Older builds allowed distinct Return/Enter codes with identical modifiers.
+            // Keep the image binding unless Shift makes this a built-in text command.
+            // Plain Space is free in either case and cannot be a valid restore key.
+            if settings.imageKey != settings.textKey, settings.imageKey.conflicts(with: settings.textKey) {
+                if settings.imageKey.modifiers & 512 != 0 {
+                    settings.imageKey = .imageDefault
+                } else {
+                    settings.textKey = .imageDefault
+                }
+            }
             // Early builds saved bare R by default and could fall back to P,
             // now reserved for tools. Preserve any other usable customization.
-            settings.resetLastSelectionKey()
+            if settings.lastSelectionKey == .rectangleKey ||
+                !settings.lastSelectionKey.canRestoreSelection(imageKey: settings.imageKey, textKey: settings.textKey) {
+                settings.resetLastSelectionKey()
+            }
         }
     }
 
@@ -352,8 +363,16 @@ struct SettingsStore {
     }
 
     func load() throws -> NativeSettings {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return NativeSettings() }
-        let data = try Data(contentsOf: fileURL)
+        try loadIfPresent() ?? NativeSettings()
+    }
+
+    func loadIfPresent() throws -> NativeSettings? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
         let settings = try JSONDecoder().decode(StoredSettings.self, from: data).settings
         try settings.validate()
         return settings
