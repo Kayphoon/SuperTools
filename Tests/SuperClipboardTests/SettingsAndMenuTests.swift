@@ -218,6 +218,93 @@ struct SettingsAndMenuTests {
         #expect(!files.fileExists(atPath: staged.path))
     }
 
+    @Test func releaseTagParsesOnlyExpectedGitHubReleaseURLs() throws {
+        let valid = try #require(URL(string: "https://github.com/Kayphoon/SuperTools/releases/tag/v0.1.26"))
+        #expect(Updater.releaseTag(from: valid) == "v0.1.26")
+        let mixedCase = try #require(URL(string: "https://GitHub.com/kayphoon/supertools/releases/tag/v1.2.3"))
+        #expect(Updater.releaseTag(from: mixedCase) == "v1.2.3")
+        #expect(Updater.assetURL(tag: "v0.1.26", name: "SuperTools-macos-arm64.zip")
+                == "https://github.com/Kayphoon/SuperTools/releases/download/v0.1.26/SuperTools-macos-arm64.zip")
+
+        for bad in [
+            "http://github.com/Kayphoon/SuperTools/releases/tag/v0.1.26",
+            "https://evil.example/Kayphoon/SuperTools/releases/tag/v0.1.26",
+            "https://github.com/Other/SuperTools/releases/tag/v0.1.26",
+            "https://github.com/Kayphoon/SuperTools/releases",
+            "https://github.com/Kayphoon/SuperTools/releases/tag/",
+            "https://github.com/Kayphoon/SuperTools/releases/tag/v0.1.26/extra"
+        ] {
+            let url = try #require(URL(string: bad))
+            #expect(Updater.releaseTag(from: url) == nil)
+        }
+    }
+
+    @Test @MainActor func updaterResolvesLatestReleaseViaRedirectWithoutGitHubAPI() async throws {
+        final class StubProtocol: URLProtocol {
+            nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, [String: String]))?
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let url = request.url, let handler = Self.handler else {
+                    client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                    return
+                }
+                let (status, headers) = handler(request)
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let session = URLSession(configuration: config)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            StubProtocol.handler = nil
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        var seenRequests: [URLRequest] = []
+        StubProtocol.handler = { request in
+            seenRequests.append(request)
+            if request.url?.path.hasSuffix("/releases/latest") == true {
+                return (302, ["Location": "https://github.com/Kayphoon/SuperTools/releases/tag/v0.1.26"])
+            }
+            return (404, [:])
+        }
+
+        let upToDate = Updater(currentVersion: "0.1.26", stagingRoot: root, session: session)
+        defer { upToDate.stop() }
+        var reportedUpToDate = false
+        upToDate.onUpToDate = { reportedUpToDate = true }
+        upToDate.checkNow(userInitiated: true)
+        for _ in 0..<100 where upToDate.state == .idle || upToDate.state == .checking {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(upToDate.state == .upToDate)
+        #expect(reportedUpToDate)
+        #expect(seenRequests.first?.httpMethod == "HEAD")
+        #expect(seenRequests.first?.url?.absoluteString == "https://github.com/Kayphoon/SuperTools/releases/latest")
+
+        let available = Updater(currentVersion: "0.1.25", stagingRoot: root, session: session)
+        defer { available.stop() }
+        available.start(autoCheck: false, autoDownload: false)
+        available.checkNow(userInitiated: false)
+        for _ in 0..<100 where available.state == .idle || available.state == .checking {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(available.state == .available("0.1.26"))
+
+        // Missing asset on download surfaces missingAssets rather than a generic failure.
+        available.downloadNow()
+        for _ in 0..<100 where available.state == .available("0.1.26") || available.state == .downloading("0.1.26") {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(available.state == .failed(UpdateError.missingAssets.localizedDescription))
+    }
+
     @Test @MainActor func settingsPanelOmitsDesignAttributionCopy() throws {
         let panel = SettingsPanel(settings: NativeSettings())
         let root = try #require(panel.window?.contentView)
